@@ -1,0 +1,70 @@
+# Integration-test server matrix (one profile at a time).
+# Usage: docker compose --profile mysql84 up -d --wait
+#        EXTDB_TEST_DB=1 EXTDB_TEST_PORT=13306 cargo test --test integration -- --ignored
+#        docker compose --profile mysql84 down -v
+services:
+  mysql84:
+    image: mysql:8.4
+    profiles: ["mysql84"]
+    command: ["--mysql-native-password=ON"]
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: extdbtest
+    ports: ["13306:3306"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mysql80:
+    image: mysql:8.0
+    profiles: ["mysql80"]
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: extdbtest
+    ports: ["13307:3306"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mysql57:
+    image: mysql:5.7
+    profiles: ["mysql57"]
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: extdbtest
+    ports: ["13308:3306"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mariadb114:
+    image: mariadb:11.4
+    profiles: ["mariadb114"]
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: extdbtest
+    ports: ["13309:3306"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -prootpw || mariadb-admin ping -h 127.0.0.1 -uroot -prootpw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mariadb1011:
+    image: mariadb:10.11
+    profiles: ["mariadb1011"]
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: extdbtest
+    ports: ["13310:3306"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -prootpw || mariadb-admin ping -h 127.0.0.1 -uroot -prootpw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30

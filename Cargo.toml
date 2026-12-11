@@ -1,0 +1,39 @@
+[package]
+name = "extdb3-rs"
+version = "0.1.0"
+edition = "2021"
+description = "extDB-RS: pure-Rust drop-in rebuild of extDB3 (Arma extension)"
+license = "GPL-3.0-or-later"
+homepage = "https://github.com/Kilo-Org/extDB-RS"
+
+[lib]
+name = "extdb3"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "extdb3-test"
+path = "src/bin/extdb3-test.rs"
+required-features = ["test-app"]
+
+[features]
+default = []
+test-app = []
+
+[dependencies]
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "client_ed25519"] }
+md-5 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+opt-level = 3
+# panic = "unwind" is the default and is required: panics are caught at the
+# FFI/worker boundary and turned into error strings, never propagated.

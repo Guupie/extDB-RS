@@ -1,0 +1,139 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: unit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Unit tests
+        run: cargo test --lib
+      - name: Clippy (deny warnings)
+        run: cargo clippy --lib -- -D warnings
+
+  build:
+    name: build (${{ matrix.os }})
+    needs: unit
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            label: linux-x64
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '-C target-feature=+crt-static' || '' }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/package.py --target-dir "target/${{ matrix.target }}/release" --out "dist/@extDB3"
+      - name: Smoke test (ctypes)
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          ls -la dist/@extDB3
+          "$PY" scripts/smoke_test.py "dist/@extDB3/$(ls dist/@extDB3 | grep -E 'extDB3_x64\\.(dll|so)' | head -1)"
+      - name: Zip artifact
+        shell: bash
+        run: |
+          cd dist
+          PY=$(command -v python3 || command -v python)
+          if command -v zip >/dev/null 2>&1; then
+            zip -r "@extDB3-${{ matrix.label }}.zip" "@extDB3"
+          else
+            "$PY" -c "import shutil; shutil.make_archive('@extDB3-${{ matrix.label }}', 'zip', '.', '@extDB3')"
+          fi
+          ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "@extDB3-${{ matrix.label }}"
+          path: dist/@extDB3-${{ matrix.label }}.zip
+
+  integration:
+    name: integration (${{ matrix.db }})
+    needs: unit
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - db: mysql84
+            port: 13306
+          - db: mysql80
+            port: 13307
+          - db: mysql57
+            port: 13308
+          - db: mariadb114
+            port: 13309
+          - db: mariadb1011
+            port: 13310
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Start ${{ matrix.db }}
+        run: docker compose --profile ${{ matrix.db }} up -d --wait
+      - name: Integration tests
+        env:
+          EXTDB_TEST_DB: "1"
+          EXTDB_TEST_PORT: ${{ matrix.port }}
+          EXTDB_TEST_ROOT_USER: root
+          EXTDB_TEST_ROOT_PASS: rootpw
+        run: cargo test --test integration --locked -- --ignored --nocapture
+      - name: Stop ${{ matrix.db }}
+        if: always()
+        run: docker compose --profile ${{ matrix.db }} down -v
+
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum *.zip > SHA256SUMS.txt
+          ls -la
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
+          generate_release_notes: true
