@@ -3,7 +3,6 @@ name: build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -22,41 +21,107 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: unit-${{ matrix.os }}
+          workspaces: ". -> target"
       - name: Unit tests
-        run: cargo test --lib
+        run: cargo test --lib --locked
       - name: Clippy (deny warnings)
-        run: cargo clippy --lib -- -D warnings
+        run: cargo clippy --lib --locked -- -D warnings
 
   build:
-    name: build (${{ matrix.os }})
+    name: build (${{ matrix.os_label }} / ${{ matrix.cpu_label }})
     needs: unit
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
-            label: windows-x64
+            os_label: windows
             target: x86_64-pc-windows-msvc
+            cpu: x86-64-v3
+            cpu_label: x86-64-v3
+            rustflags: "-C target-feature=+crt-static -C target-cpu=x86-64-v3"
+            smoke: "true"
+          - os: windows-latest
+            os_label: windows
+            target: x86_64-pc-windows-msvc
+            cpu: x86-64-v4
+            cpu_label: x86-64-v4
+            rustflags: "-C target-feature=+crt-static -C target-cpu=x86-64-v4"
+            smoke: "false"
+          - os: windows-latest
+            os_label: windows
+            target: x86_64-pc-windows-msvc
+            cpu: znver4
+            cpu_label: znver4
+            rustflags: "-C target-feature=+crt-static -C target-cpu=znver4"
+            smoke: "false"
+          - os: windows-latest
+            os_label: windows
+            target: x86_64-pc-windows-msvc
+            cpu: znver5
+            cpu_label: znver5
+            rustflags: "-C target-feature=+crt-static -C target-cpu=znver5"
+            smoke: "false"
           - os: ubuntu-22.04
-            label: linux-x64
+            os_label: linux
             target: x86_64-unknown-linux-gnu
+            cpu: x86-64-v3
+            cpu_label: x86-64-v3
+            rustflags: "-C target-cpu=x86-64-v3"
+            smoke: "true"
+          - os: ubuntu-22.04
+            os_label: linux
+            target: x86_64-unknown-linux-gnu
+            cpu: x86-64-v4
+            cpu_label: x86-64-v4
+            rustflags: "-C target-cpu=x86-64-v4"
+            smoke: "false"
+          - os: ubuntu-22.04
+            os_label: linux
+            target: x86_64-unknown-linux-gnu
+            cpu: znver4
+            cpu_label: znver4
+            rustflags: "-C target-cpu=znver4"
+            smoke: "false"
+          - os: ubuntu-22.04
+            os_label: linux
+            target: x86_64-unknown-linux-gnu
+            cpu: znver5
+            cpu_label: znver5
+            rustflags: "-C target-cpu=znver5"
+            smoke: "false"
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: build-${{ matrix.os_label }}-${{ matrix.cpu_label }}
+          workspaces: ". -> target"
       - name: Build release
         shell: bash
         env:
-          RUSTFLAGS: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '-C target-feature=+crt-static' || '' }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
           PY=$(command -v python3 || command -v python)
           "$PY" scripts/package.py --target-dir "target/${{ matrix.target }}/release" --out "dist/@extDB3"
+      # Only x86-64-v3 is executed: hosted runners are not guaranteed to
+      # expose AVX-512 / Zen 4/5 feature sets.
       - name: Smoke test (ctypes)
+        if: matrix.smoke == 'true'
         shell: bash
         run: |
           PY=$(command -v python3 || command -v python)
@@ -65,18 +130,15 @@ jobs:
       - name: Zip artifact
         shell: bash
         run: |
-          cd dist
           PY=$(command -v python3 || command -v python)
-          if command -v zip >/dev/null 2>&1; then
-            zip -r "@extDB3-${{ matrix.label }}.zip" "@extDB3"
-          else
-            "$PY" -c "import shutil; shutil.make_archive('@extDB3-${{ matrix.label }}', 'zip', '.', '@extDB3')"
-          fi
-          ls -la
+          ASSET="@extDB3-${{ matrix.os_label }}-${{ matrix.cpu_label }}"
+          "$PY" -c "import shutil; shutil.make_archive('dist/${ASSET}', 'zip', 'dist', '@extDB3')"
+          ls -lh "dist/${ASSET}.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: "@extDB3-${{ matrix.label }}"
-          path: dist/@extDB3-${{ matrix.label }}.zip
+          name: "@extDB3-${{ matrix.os_label }}-${{ matrix.cpu_label }}"
+          path: dist/@extDB3-${{ matrix.os_label }}-${{ matrix.cpu_label }}.zip
+          if-no-files-found: error
 
   integration:
     name: integration (${{ matrix.db }})
@@ -100,6 +162,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: integration-${{ matrix.db }}
+          workspaces: ". -> target"
       - name: Start ${{ matrix.db }}
         run: docker compose --profile ${{ matrix.db }} up -d --wait
       - name: Integration tests
@@ -112,28 +179,3 @@ jobs:
       - name: Stop ${{ matrix.db }}
         if: always()
         run: docker compose --profile ${{ matrix.db }} down -v
-
-  release:
-    name: release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Checksums
-        run: |
-          cd artifacts
-          sha256sum *.zip > SHA256SUMS.txt
-          ls -la
-          cat SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/*.zip
-            artifacts/SHA256SUMS.txt
-          generate_release_notes: true

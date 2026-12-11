@@ -155,14 +155,37 @@ python3 scripts/package.py            # -> dist/@extDB3/
 Windows (static CRT):
 
 ```powershell
-./scripts/build.ps1
+./scripts/build.ps1                 # baseline x86-64
+./scripts/build.ps1 -Cpu x86-64-v3   # optimized variants also supported:
+./scripts/build.ps1 -Cpu x86-64-v4   #   x86-64-v4, znver4, znver5
 ```
 
 Linux:
 
 ```bash
-./scripts/build.sh
+./scripts/build.sh                    # baseline x86-64
+./scripts/build.sh x86-64-v3          # optimized variants also supported:
+./scripts/build.sh znver4             #   x86-64-v4, znver5
 ```
+
+### Release builds (GitHub)
+
+GitHub Releases are published automatically, Clubify-style: bump
+`[package].version` in `Cargo.toml` and push it to `main`. The release
+workflow compares the version against the previous commit, skips
+unchanged versions, runs the tests, then builds and publishes a draft
+release (verified, then un-drafted) with Windows and Linux zips for:
+
+| Variant     | Minimum CPU                                  |
+| ----------- | -------------------------------------------- |
+| `x86-64-v3` | AVX/AVX2/BMI/FMA era (Haswell/Zen and newer) |
+| `x86-64-v4` | AVX-512F/BW/CD/DQ/VL                         |
+| `znver4`    | AMD Zen 4                                    |
+| `znver5`    | AMD Zen 5                                    |
+
+Each zip contains a complete `@extDB3/` directory; `x86-64-v3` is the
+broad/default optimized choice. A manual **Release → Run workflow**
+dispatch re-releases the version currently in `Cargo.toml`.
 
 Interactive test REPL (port of the original test app):
 

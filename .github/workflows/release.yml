@@ -1,0 +1,328 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Detect version bump
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      bumped: ${{ steps.version.outputs.bumped }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect version bump
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          parse_version() {
+            awk '
+              /^\[package\][[:space:]]*$/ { in_package = 1; next }
+              /^\[/ { in_package = 0 }
+              in_package && /^version[[:space:]]*=/ {
+                line = $0
+                sub(/^[^"]*"/, "", line)
+                sub(/".*$/, "", line)
+                print line
+                exit
+              }
+            ' "$1"
+          }
+
+          version=$(parse_version Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "Could not find [package].version in Cargo.toml." >&2
+            exit 1
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid application version '$version' in Cargo.toml." >&2
+            exit 1
+          fi
+
+          bumped=true
+          if [ "${{ github.event_name }}" = "push" ]; then
+            before="${{ github.event.before }}"
+            if [ -n "$before" ] && ! [[ "$before" =~ ^0+$ ]] && git cat-file -e "${before}:Cargo.toml" 2>/dev/null; then
+              previous_file=$(mktemp)
+              git show "${before}:Cargo.toml" > "$previous_file"
+              previous=$(parse_version "$previous_file")
+              rm -f "$previous_file"
+              if [ -n "$previous" ] && [ "$previous" = "$version" ]; then
+                bumped=false
+              fi
+            fi
+          fi
+
+          prerelease=false
+          case "$version" in
+            *-*) prerelease=true ;;
+          esac
+
+          {
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "bumped=$bumped"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$bumped" = "true" ]; then
+            echo "extDB-RS version $version will be released."
+          else
+            echo "Version $version was already released; nothing to build."
+          fi
+
+  verify:
+    name: Verify
+    needs: detect
+    if: needs.detect.outputs.bumped == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: verify-linux
+          workspaces: ". -> target"
+
+      - name: Unit tests
+        run: cargo test --lib --locked
+
+      - name: Clippy (deny warnings)
+        run: cargo clippy --lib --locked -- -D warnings
+
+  build:
+    name: build (${{ matrix.os_label }} / ${{ matrix.cpu_label }})
+    needs: [detect, verify]
+    if: needs.detect.outputs.bumped == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            os_label: windows
+            target: x86_64-pc-windows-msvc
+            cpu: x86-64-v3
+            cpu_label: x86-64-v3
+            rustflags: "-C target-feature=+crt-static -C target-cpu=x86-64-v3"
+            smoke: "true"
+          - os: windows-latest
+            os_label: windows
+            target: x86_64-pc-windows-msvc
+            cpu: x86-64-v4
+            cpu_label: x86-64-v4
+            rustflags: "-C target-feature=+crt-static -C target-cpu=x86-64-v4"
+            smoke: "false"
+          - os: windows-latest
+            os_label: windows
+            target: x86_64-pc-windows-msvc
+            cpu: znver4
+            cpu_label: znver4
+            rustflags: "-C target-feature=+crt-static -C target-cpu=znver4"
+            smoke: "false"
+          - os: windows-latest
+            os_label: windows
+            target: x86_64-pc-windows-msvc
+            cpu: znver5
+            cpu_label: znver5
+            rustflags: "-C target-feature=+crt-static -C target-cpu=znver5"
+            smoke: "false"
+          - os: ubuntu-22.04
+            os_label: linux
+            target: x86_64-unknown-linux-gnu
+            cpu: x86-64-v3
+            cpu_label: x86-64-v3
+            rustflags: "-C target-cpu=x86-64-v3"
+            smoke: "true"
+          - os: ubuntu-22.04
+            os_label: linux
+            target: x86_64-unknown-linux-gnu
+            cpu: x86-64-v4
+            cpu_label: x86-64-v4
+            rustflags: "-C target-cpu=x86-64-v4"
+            smoke: "false"
+          - os: ubuntu-22.04
+            os_label: linux
+            target: x86_64-unknown-linux-gnu
+            cpu: znver4
+            cpu_label: znver4
+            rustflags: "-C target-cpu=znver4"
+            smoke: "false"
+          - os: ubuntu-22.04
+            os_label: linux
+            target: x86_64-unknown-linux-gnu
+            cpu: znver5
+            cpu_label: znver5
+            rustflags: "-C target-cpu=znver5"
+            smoke: "false"
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.os_label }}-${{ matrix.cpu_label }}
+          workspaces: ". -> target"
+
+      - name: Build release
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/package.py --target-dir "target/${{ matrix.target }}/release" --out "dist/@extDB3"
+
+      # Only the x86-64-v3 build is smoke-tested: GitHub-hosted runners are
+      # not guaranteed to expose AVX-512 (v4) or Zen 4/5-specific features.
+      - name: Smoke test (ctypes)
+        if: matrix.smoke == 'true'
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          ls -la dist/@extDB3
+          "$PY" scripts/smoke_test.py "dist/@extDB3/$(ls dist/@extDB3 | grep -E 'extDB3_x64\\.(dll|so)' | head -1)"
+
+      - name: Zip release asset
+        shell: bash
+        run: |
+          PY=$(command -v python3 || command -v python)
+          ASSET="extDB3-v${{ needs.detect.outputs.version }}-${{ matrix.os_label }}-${{ matrix.cpu_label }}"
+          "$PY" -c "import shutil; shutil.make_archive('dist/${ASSET}', 'zip', 'dist', '@extDB3')"
+          ls -lh "dist/${ASSET}.zip"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os_label }}-${{ matrix.cpu_label }}
+          path: dist/extDB3-v${{ needs.detect.outputs.version }}-${{ matrix.os_label }}-${{ matrix.cpu_label }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [detect, build]
+    if: needs.detect.outputs.bumped == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum *.zip > SHA256SUMS.txt
+          ls -la
+          cat SHA256SUMS.txt
+
+      - name: Create draft release and upload assets
+        id: release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ needs.detect.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: extDB-RS ${{ needs.detect.outputs.version }}
+          body: |
+            Pure-Rust drop-in rebuild of extDB3 ${{ needs.detect.outputs.version }}.
+
+            Each zip contains a complete `@extDB3/` directory. Pick the variant
+            matching your server CPU (`x86-64-v3` is the broadest):
+
+            - `x86-64-v3`: AVX/AVX2/BMI/FMA-era CPUs (Haswell/Zen and newer)
+            - `x86-64-v4`: AVX-512F/BW/CD/DQ/VL CPUs
+            - `znver4`: AMD Zen 4
+            - `znver5`: AMD Zen 5
+
+            Windows builds use a static CRT. Linux builds are built on
+            Ubuntu 22.04 (glibc 2.35 baseline).
+
+            extDB-RS reports `9:VERSION` as `0.1`; relax the stock
+            `parseNumber < 1.026` SQF gate when adopting it (see README).
+          draft: true
+          prerelease: ${{ needs.detect.outputs.prerelease }}
+          fail_on_error: true
+          files: |
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
+
+      - name: Verify assets and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$RELEASE_ID" ]; then
+            echo "softprops/action-gh-release did not report a release id." >&2
+            exit 1
+          fi
+
+          release_json=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}")
+          for asset in artifacts/*.zip artifacts/SHA256SUMS.txt; do
+            name=$(basename "$asset")
+            count=$(printf '%s' "$release_json" | jq --arg name "$name" '[.assets[] | select(.name == $name)] | length')
+            if [ "$count" -ne 1 ]; then
+              echo "Release $TAG asset check failed for $name (found $count)." >&2
+              exit 1
+            fi
+          done
+
+          draft=$(printf '%s' "$release_json" | jq -r '.draft')
+          if [ "$draft" = "true" ]; then
+            printf '{"draft":false}' | gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --input - >/dev/null
+            echo "Published release $TAG with all assets."
+          else
+            echo "Release $TAG is already public."
+          fi
