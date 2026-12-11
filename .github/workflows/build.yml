@@ -1,5 +1,11 @@
 name: build
 
+# This repo uses SHA-256 objects (64-char IDs). checkout < v6.0.3 always
+# ran plain `git init` (SHA-1), so fetching the trigger SHA failed with
+# "couldn't find remote ref <sha256>". checkout >= v6.0.3 auto-detects
+# SHA-256 (`git init --object-format=sha256`); GIT_DEFAULT_HASH on each
+# checkout step is a fallback if that detection fails.
+
 on:
   push:
     branches: [main]
@@ -17,7 +23,9 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-22.04]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -99,7 +107,9 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -160,7 +170,9 @@ jobs:
           - db: mariadb1011
             port: 13310
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
       - uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
