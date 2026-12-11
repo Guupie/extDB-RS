@@ -28,139 +28,136 @@ fn is_number_char(b: u8) -> bool {
     b == b'e' || b == b'+' || b == b'-' || b.is_ascii_digit() || b == b'.'
 }
 
-fn extract_string(input: &[u8], pos: &mut usize, quote: u8, out: &mut Vec<Vec<u8>>) -> bool {
-    // input[*pos] == quote
+/// Scan a quoted string starting at `input[*pos] == quote`, advancing
+/// `pos` past the closing quote (or to end of input for an unterminated
+/// string, matching the original partial-token behavior). With `build`,
+/// returns the decoded contents: borrowed slice when there are no doubled
+/// quotes, owned only when collapsing is needed. With `build == false`
+/// (skipping), returns `None` and never allocates.
+fn scan_quoted<'a>(
+    input: &'a [u8],
+    pos: &mut usize,
+    quote: u8,
+    build: bool,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
     *pos += 1;
-    if *pos > input.len() {
-        return false;
-    }
-    let mut s: Vec<u8> = Vec::new();
-    while *pos < input.len() {
-        let c = input[*pos];
-        if c == quote {
-            if *pos + 1 < input.len() && input[*pos + 1] == quote {
-                s.push(quote);
-                *pos += 2;
+    let start = *pos;
+    let mut i = start;
+    let mut first_double: Option<usize> = None;
+    let mut close: Option<usize> = None;
+    while i < input.len() {
+        if input[i] == quote {
+            if i + 1 < input.len() && input[i + 1] == quote {
+                if first_double.is_none() {
+                    first_double = Some(i);
+                }
+                i += 2;
             } else {
-                *pos += 1;
+                close = Some(i);
                 break;
             }
         } else {
-            s.push(c);
-            *pos += 1;
+            i += 1;
         }
     }
-    out.push(s);
-    true
-}
-
-fn skip_string(input: &[u8], pos: &mut usize, quote: u8) -> bool {
-    *pos += 1;
-    if *pos > input.len() {
-        return false;
+    let end = close.unwrap_or(input.len());
+    *pos = close.map_or(input.len(), |c| c + 1);
+    if !build {
+        return None;
     }
-    while *pos < input.len() {
-        let c = input[*pos];
-        if c == quote {
-            if *pos + 1 < input.len() && input[*pos + 1] == quote {
-                *pos += 2;
-            } else {
-                *pos += 1;
-                break;
+    match first_double {
+        None => Some(std::borrow::Cow::Borrowed(&input[start..end])),
+        Some(_) => {
+            let mut out: Vec<u8> = Vec::with_capacity(end - start);
+            let mut seg_start = start;
+            let mut j = start;
+            while j < end {
+                if input[j] == quote && j + 1 < end && input[j + 1] == quote {
+                    out.extend_from_slice(&input[seg_start..j]);
+                    out.push(quote);
+                    j += 2;
+                    seg_start = j;
+                } else {
+                    j += 1;
+                }
             }
-        } else {
-            *pos += 1;
+            out.extend_from_slice(&input[seg_start..end]);
+            Some(std::borrow::Cow::Owned(out))
         }
     }
-    true
 }
 
-fn extract_number(input: &[u8], pos: &mut usize, out: &mut Vec<Vec<u8>>) -> bool {
+/// Advance `pos` over a number token; returns the token start.
+fn scan_number(input: &[u8], pos: &mut usize) -> usize {
     let start = *pos;
     while *pos < input.len() && is_number_char(input[*pos]) {
         *pos += 1;
     }
-    out.push(input[start..*pos].to_vec());
-    true
+    start
 }
 
-fn skip_number(input: &[u8], pos: &mut usize) -> bool {
-    while *pos < input.len() && is_number_char(input[*pos]) {
-        *pos += 1;
-    }
-    true
-}
-
-fn extract_special(input: &[u8], pos: &mut usize, out: &mut Vec<Vec<u8>>) -> bool {
-    // input[*pos] == '<'
-    *pos += 1;
-    let mut s: Vec<u8> = vec![b'<'];
-    while *pos < input.len() {
-        let c = input[*pos];
-        *pos += 1;
-        if c == b'>' {
-            s.push(b'>');
-            out.push(s);
-            return true;
-        }
-        s.push(c);
-    }
-    false
-}
-
-fn skip_special(input: &[u8], pos: &mut usize) -> bool {
+/// Scan a `<…>` special starting at `input[*pos] == '<'`. Returns whether
+/// a closing `>` was found; with `build`, also yields the verbatim slice
+/// (allocation-free — the caller copies it once, as before).
+fn scan_special<'a>(
+    input: &'a [u8],
+    pos: &mut usize,
+    build: bool,
+) -> (bool, Option<std::borrow::Cow<'a, [u8]>>) {
+    let start = *pos;
     *pos += 1;
     while *pos < input.len() {
         let c = input[*pos];
         *pos += 1;
         if c == b'>' {
-            return true;
+            let token = build.then(|| std::borrow::Cow::Borrowed(&input[start..*pos]));
+            return (true, token);
         }
     }
-    false
+    (false, None)
 }
 
+/// Skip a nested array iteratively with an explicit depth counter.
+/// (The recursive original could overflow the stack — an uncatchable
+/// abort — on deeply nested input such as `[[[[…`.)
 fn skip_array(input: &[u8], pos: &mut usize) -> bool {
     // input[*pos] == '['
+    let mut depth = 1usize;
     *pos += 1;
-    loop {
+    while depth > 0 {
         if *pos >= input.len() {
             return false;
         }
         match input[*pos] {
             b'<' => {
-                if !skip_special(input, pos) {
+                if !scan_special(input, pos, false).0 {
                     return false;
                 }
             }
             b'"' => {
-                if !skip_string(input, pos, b'"') {
-                    return false;
-                }
+                scan_quoted(input, pos, b'"', false);
             }
             b'\'' => {
-                if !skip_string(input, pos, b'\'') {
-                    return false;
-                }
+                scan_quoted(input, pos, b'\'', false);
             }
             b',' | b' ' => {
                 *pos += 1;
             }
             b']' => {
                 *pos += 1;
-                return true;
+                depth -= 1;
             }
             b'[' => {
-                if !skip_array(input, pos) {
-                    return false;
-                }
+                *pos += 1;
+                depth += 1;
             }
             c if is_number_start(c) => {
-                skip_number(input, pos);
+                scan_number(input, pos);
             }
             _ => return false,
         }
     }
+    true
 }
 
 fn extract_array(input: &[u8], out: &mut Vec<Vec<u8>>) -> bool {
@@ -171,19 +168,21 @@ fn extract_array(input: &[u8], out: &mut Vec<Vec<u8>>) -> bool {
         }
         match input[pos] {
             b'<' => {
-                if !extract_special(input, &mut pos, out) {
+                let (ok, token) = scan_special(input, &mut pos, true);
+                if !ok {
                     return false;
                 }
+                out.push(token.expect("built special token").into_owned());
             }
             b'"' => {
-                if !extract_string(input, &mut pos, b'"', out) {
-                    return false;
-                }
+                // scan_quoted always yields a token when building
+                // (partial content for unterminated strings, as before).
+                let token = scan_quoted(input, &mut pos, b'"', true).expect("built quoted token");
+                out.push(token.into_owned());
             }
             b'\'' => {
-                if !extract_string(input, &mut pos, b'\'', out) {
-                    return false;
-                }
+                let token = scan_quoted(input, &mut pos, b'\'', true).expect("built quoted token");
+                out.push(token.into_owned());
             }
             b',' | b' ' => {
                 pos += 1;
@@ -195,7 +194,8 @@ fn extract_array(input: &[u8], out: &mut Vec<Vec<u8>>) -> bool {
                 let _ = skip_array(input, &mut pos);
             }
             c if is_number_start(c) => {
-                extract_number(input, &mut pos, out);
+                let start = scan_number(input, &mut pos);
+                out.push(input[start..pos].to_vec());
             }
             _ => return false,
         }
@@ -318,5 +318,27 @@ mod tests {
         let (ok, out) = tokens(b"[ 1 , 'x' , 2 ]");
         assert!(ok);
         assert_eq!(as_strings(out), vec!["1", "x", "2"]);
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow_stack() {
+        // 100k nested arrays: the recursive skip would abort the process;
+        // the iterative skip must parse (nested content yields no tokens).
+        let depth = 100_000usize;
+        let mut input: Vec<u8> = Vec::with_capacity(2 * depth + 3);
+        input.push(b'[');
+        input.resize(1 + depth, b'[');
+        input.resize(1 + 2 * depth, b']');
+        input.extend_from_slice(b",7]");
+        let (ok, out) = tokens(&input);
+        assert!(ok);
+        assert_eq!(as_strings(out), vec!["7"]);
+        // Unbalanced deep nesting fails cleanly instead of crashing.
+        let mut bad: Vec<u8> = Vec::new();
+        bad.push(b'[');
+        bad.resize(1 + depth, b'[');
+        bad.push(b']');
+        let (ok2, _) = tokens(&bad);
+        assert!(!ok2);
     }
 }

@@ -11,10 +11,9 @@
 
 use std::ffi::{c_char, c_int, CStr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub mod beguid;
 pub mod config;
@@ -30,7 +29,39 @@ pub mod timeutil;
 pub use ext::Ext;
 
 static EXT: OnceLock<Ext> = OnceLock::new();
-static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// Lock a mutex, recovering from poisoning. Every lock in this crate guards
+/// plain data (maps, counters, pool/logger state) with no cross-lock
+/// invariants that a panic mid-operation could corrupt in a way that makes
+/// recovery unsafe: std collections stay structurally valid, and the
+/// panicking call itself is converted to an error string at the FFI/worker
+/// boundary. Without recovery, one panic would brick the extension for the
+/// rest of the process lifetime (every later call re-panics on the poison).
+#[inline]
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// RwLock read guard with poison recovery (see [`lock`]).
+#[inline]
+pub(crate) fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    match lock.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// RwLock write guard with poison recovery (see [`lock`]).
+#[inline]
+pub(crate) fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    match lock.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 #[cfg(windows)]
 static MODULE_HANDLE: AtomicUsize = AtomicUsize::new(0);
@@ -56,7 +87,9 @@ mod ffi_windows {
                 MODULE_HANDLE.store(hinst as usize, Ordering::SeqCst);
             }
             DLL_PROCESS_DETACH => {
-                super::SHUTDOWN.store(true, Ordering::SeqCst);
+                // Nothing to do: worker threads belong to the process,
+                // which is exiting; joining here would deadlock under the
+                // loader lock (see above). No global flag is consulted.
             }
             _ => {}
         }
@@ -98,11 +131,19 @@ fn windows_module_path() -> Option<PathBuf> {
         }
     }
     let mut buf = vec![0u16; 1024];
-    let len = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) };
-    if len == 0 {
-        return None;
-    }
-    let s = String::from_utf16_lossy(&buf[..len as usize]);
+    let len = loop {
+        let len = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) };
+        if len == 0 {
+            return None;
+        }
+        // GetModuleFileNameW returns the buffer size when the path did not
+        // fit; grow and retry instead of silently truncating the config dir.
+        if (len as usize) < buf.len() || buf.len() >= 32_768 {
+            break len as usize;
+        }
+        buf.resize(buf.len() * 2, 0);
+    };
+    let s = String::from_utf16_lossy(&buf[..len]);
     Some(PathBuf::from(s))
 }
 
@@ -151,18 +192,14 @@ pub extern "C" fn RVExtension(output: *mut c_char, output_size: c_int, function:
         write_output(output, output_size, b"");
         return;
     }
-    // SAFETY: Arma guarantees a NUL-terminated input string.
-    let input = unsafe { CStr::from_ptr(function) }.to_bytes().to_vec();
+    // SAFETY: Arma guarantees a NUL-terminated input string, valid for the
+    // call duration. Borrowed zero-copy: `Ext::call` copies only for queued
+    // async jobs, which own their data.
+    let input = unsafe { CStr::from_ptr(function) }.to_bytes();
     let limit = (output_size - 1) as usize;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        global_ext().call(&input, limit)
+        global_ext().call(input, limit)
     }))
     .unwrap_or_else(|_| b"[0,\"Error extDB3Exception Exception\"]".to_vec());
     write_output(output, output_size, &result);
-}
-
-// Referenced on non-Windows targets to keep the shutdown flag meaningful.
-#[allow(dead_code)]
-fn shutdown_requested() -> bool {
-    SHUTDOWN.load(Ordering::SeqCst)
 }

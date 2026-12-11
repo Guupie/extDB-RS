@@ -8,7 +8,7 @@
 
 use super::Protocol;
 use crate::db;
-use crate::format::{format_sql_cell, RowWriter};
+use crate::format::{append_sql_cell, RowWriter};
 use crate::pool::DatabasePool;
 use std::sync::Arc;
 
@@ -41,7 +41,17 @@ impl SqlProtocol {
 
 impl Protocol for SqlProtocol {
     fn call(&self, input: &[u8], async_: bool) -> Vec<u8> {
-        let sql = String::from_utf8_lossy(input).into_owned();
+        // Borrow the SQL text when it is valid UTF-8 (the norm); the lossy
+        // owned copy is only materialized for invalid bytes, preserving
+        // the previous conversion semantics exactly.
+        let owned_sql;
+        let sql: &str = match std::str::from_utf8(input) {
+            Ok(s) => s,
+            Err(_) => {
+                owned_sql = String::from_utf8_lossy(input).into_owned();
+                &owned_sql
+            }
+        };
         let mut checkout = match self.pool.checkout(!async_) {
             Ok(c) => c,
             Err(e) => return e.error_string().to_vec(),
@@ -51,13 +61,14 @@ impl Protocol for SqlProtocol {
         let null_obj = self.null_obj;
         let result = {
             let mut writer = RowWriter::new(&mut out);
-            db::text_query(checkout.conn(), &sql, |cols, vals| {
-                let fields: Vec<Vec<u8>> = vals
-                    .iter()
-                    .zip(cols.iter())
-                    .map(|(v, c)| format_sql_cell(*c, v, string_mode, null_obj))
-                    .collect();
-                writer.row(&fields);
+            db::text_query(checkout.conn(), sql, |cols, row| {
+                writer.begin_row();
+                for (i, &col) in cols.iter().enumerate().take(row.len()) {
+                    let value = row.as_ref(i).unwrap_or(&db::NULL_VALUE);
+                    writer
+                        .field_with(|out| append_sql_cell(out, col, value, string_mode, null_obj));
+                }
+                writer.end_row();
                 Ok(())
             })
         };
@@ -81,7 +92,7 @@ mod tests {
     use super::*;
     use crate::db::DbConfig;
     use crate::pool::DatabasePool;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn init_option_parsing() {
@@ -94,7 +105,7 @@ mod tests {
                 database: "d".into(),
             },
             1,
-            Arc::new(Mutex::new(64)),
+            Arc::new(AtomicUsize::new(64)),
         ));
         let p = SqlProtocol::new(pool.clone(), "TEXT-NULL");
         assert_eq!(p.string_mode, 1);

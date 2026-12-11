@@ -22,8 +22,8 @@ use crate::protocols::sql_custom::{self, SqlCustomProtocol};
 use crate::protocols::Protocol;
 use crate::timeutil;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -55,8 +55,8 @@ struct Shared {
     pools: RwLock<HashMap<String, Arc<DatabasePool>>>,
     results: Mutex<HashMap<u64, StoredResult>>,
     counter: AtomicU64,
-    stmt_cache_size: Arc<Mutex<usize>>,
-    custom_stmt_total: Mutex<usize>,
+    stmt_cache_size: Arc<AtomicUsize>,
+    custom_stmt_total: AtomicUsize,
     logger: Arc<Logger>,
     base_path: PathBuf,
     log_dir: PathBuf,
@@ -175,8 +175,8 @@ impl Ext {
             pools: RwLock::new(HashMap::new()),
             results: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(FIRST_ID),
-            stmt_cache_size: Arc::new(Mutex::new(64)),
-            custom_stmt_total: Mutex::new(0),
+            stmt_cache_size: Arc::new(AtomicUsize::new(64)),
+            custom_stmt_total: AtomicUsize::new(0),
             logger: logger.clone(),
             base_path: base_path.clone(),
             log_dir: log_dir.clone(),
@@ -219,7 +219,7 @@ impl Ext {
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         self.stop_workers();
-        if let Some(h) = self.reaper.lock().unwrap().take() {
+        if let Some(h) = crate::lock(&self.reaper).take() {
             let _ = h.join();
         }
     }
@@ -232,19 +232,23 @@ impl Ext {
         let (tx, rx) = channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
         let mut handles = Vec::with_capacity(self.info.max_threads);
-        for _ in 0..self.info.max_threads {
+        for i in 0..self.info.max_threads {
             let rx = rx.clone();
             let shared = self.shared.clone();
-            handles.push(std::thread::spawn(move || worker_loop(rx, shared)));
+            let handle = std::thread::Builder::new()
+                .name(format!("extdb3-worker-{i}"))
+                .spawn(move || worker_loop(rx, shared))
+                .expect("worker thread spawn");
+            handles.push(handle);
         }
-        let mut w = self.workers.lock().unwrap();
+        let mut w = crate::lock(&self.workers);
         w.sender = Some(tx);
         w.handles = handles;
     }
 
     fn stop_workers(&self) {
         let (sender, handles) = {
-            let mut w = self.workers.lock().unwrap();
+            let mut w = crate::lock(&self.workers);
             (w.sender.take(), std::mem::take(&mut w.handles))
         };
         drop(sender);
@@ -255,7 +259,7 @@ impl Ext {
 
     fn queue(&self, job: Job) {
         let sender = {
-            let w = self.workers.lock().unwrap();
+            let w = crate::lock(&self.workers);
             w.sender.clone()
         };
         if let Some(tx) = sender {
@@ -270,23 +274,26 @@ impl Ext {
     fn start_reaper(&self) {
         let shutdown = self.shutdown.clone();
         let shared = self.shared.clone();
-        let handle = std::thread::spawn(move || loop {
-            for _ in 0..60 {
+        let handle = std::thread::Builder::new()
+            .name("extdb3-reaper".to_string())
+            .spawn(move || loop {
+                for _ in 0..60 {
+                    if shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
                 if shutdown.load(Ordering::SeqCst) {
                     return;
                 }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            if shutdown.load(Ordering::SeqCst) {
-                return;
-            }
-            let pools: Vec<Arc<DatabasePool>> =
-                shared.pools.read().unwrap().values().cloned().collect();
-            for pool in pools {
-                pool.prune_idle(Duration::from_secs(600));
-            }
-        });
-        *self.reaper.lock().unwrap() = Some(handle);
+                let pools: Vec<Arc<DatabasePool>> =
+                    crate::read(&shared.pools).values().cloned().collect();
+                for pool in pools {
+                    pool.prune_idle(Duration::from_secs(600));
+                }
+            })
+            .expect("reaper thread spawn");
+        *crate::lock(&self.reaper) = Some(handle);
     }
 
     /// RESET semantics (original): stop/recreate workers, clear protocols
@@ -294,14 +301,15 @@ impl Ext {
     fn reset(&self) {
         self.stop_workers();
         {
-            self.shared.protocols.write().unwrap().clear();
+            crate::write(&self.shared.protocols).clear();
         }
         {
-            self.shared.pools.write().unwrap().clear();
+            crate::write(&self.shared.pools).clear();
         }
         {
-            *self.shared.custom_stmt_total.lock().unwrap() = 0;
-            *self.shared.stmt_cache_size.lock().unwrap() = 64;
+            // Relaxed: sizing hints only, no invariant attached.
+            self.shared.custom_stmt_total.store(0, Ordering::Relaxed);
+            self.shared.stmt_cache_size.store(64, Ordering::Relaxed);
         }
         self.start_workers();
     }
@@ -311,8 +319,10 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn save_result(&self, message: Vec<u8>) -> u64 {
-        let id = self.shared.counter.fetch_add(1, Ordering::SeqCst);
-        self.shared.results.lock().unwrap().insert(
+        // Relaxed suffices: the atomic RMW guarantees unique IDs, and the
+        // results-store insert below publishes via its Mutex.
+        let id = self.shared.counter.fetch_add(1, Ordering::Relaxed);
+        crate::lock(&self.shared.results).insert(
             id,
             StoredResult {
                 wait: false,
@@ -324,24 +334,31 @@ impl Ext {
     }
 
     fn get_single(&self, id: u64, limit: usize) -> Vec<u8> {
-        let mut results = self.shared.results.lock().unwrap();
-        let Some(entry) = results.get(&id) else {
-            return Vec::new();
+        // Remove under the lock, copy (only if a multi-part cursor is
+        // part-way through) after releasing it; the common offset-0 path
+        // moves the stored buffer with no copy at all.
+        let entry = {
+            let mut results = crate::lock(&self.shared.results);
+            let Some(entry) = results.get(&id) else {
+                return Vec::new();
+            };
+            if entry.wait {
+                return b"[3]".to_vec();
+            }
+            if entry.message.len() - entry.offset > limit {
+                return b"[5]".to_vec();
+            }
+            results.remove(&id).expect("entry checked present above")
         };
-        if entry.wait {
-            return b"[3]".to_vec();
+        if entry.offset == 0 {
+            entry.message
+        } else {
+            entry.message[entry.offset..].to_vec()
         }
-        let remaining = &entry.message[entry.offset..];
-        if remaining.len() > limit {
-            return b"[5]".to_vec();
-        }
-        let out = remaining.to_vec();
-        results.remove(&id);
-        out
     }
 
     fn get_multi(&self, id: u64, limit: usize) -> Vec<u8> {
-        let mut results = self.shared.results.lock().unwrap();
+        let mut results = crate::lock(&self.shared.results);
         let Some(entry) = results.get_mut(&id) else {
             return Vec::new();
         };
@@ -363,17 +380,18 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn find_protocol(&self, name: &[u8]) -> Option<Arc<dyn Protocol>> {
+        // Borrowed lookup on the valid-UTF-8 fast path (protocol names are
+        // ASCII); lossy key only for invalid bytes, as before.
+        if let Ok(key) = std::str::from_utf8(name) {
+            return crate::read(&self.shared.protocols).get(key).cloned();
+        }
         let key = String::from_utf8_lossy(name).into_owned();
-        self.shared.protocols.read().unwrap().get(&key).cloned()
+        crate::read(&self.shared.protocols).get(&key).cloned()
     }
 
     fn protocol_exists(&self, name: &[u8]) -> bool {
         let key = String::from_utf8_lossy(name);
-        self.shared
-            .protocols
-            .read()
-            .unwrap()
-            .contains_key(key.as_ref())
+        crate::read(&self.shared.protocols).contains_key(key.as_ref())
     }
 
     /// Split `0:<proto>:<data>` / `1:` / `2:` at the second colon (index ≥ 2).
@@ -443,8 +461,8 @@ impl Ext {
             ));
             return b"[0,\"Error Unknown Protocol\"]".to_vec();
         }
-        let id = self.shared.counter.fetch_add(1, Ordering::SeqCst);
-        self.shared.results.lock().unwrap().insert(
+        let id = self.shared.counter.fetch_add(1, Ordering::Relaxed);
+        crate::lock(&self.shared.results).insert(
             id,
             StoredResult {
                 wait: true,
@@ -465,7 +483,7 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn connect_database(&self, conf_section: &str, database_id: &str) -> Vec<u8> {
-        if self.shared.pools.read().unwrap().contains_key(database_id) {
+        if crate::read(&self.shared.pools).contains_key(database_id) {
             self.logger()
                 .info("extDB3: Already Connected to a Database");
             return b"[0,\"Already Connected to Database\"]".to_vec();
@@ -504,11 +522,7 @@ impl Ext {
         ));
         match pool.probe() {
             Ok(()) => {
-                self.shared
-                    .pools
-                    .write()
-                    .unwrap()
-                    .insert(database_id.to_string(), pool);
+                crate::write(&self.shared.pools).insert(database_id.to_string(), pool);
                 b"[1]".to_vec()
             }
             Err(e) => {
@@ -528,7 +542,7 @@ impl Ext {
         init_data: &str,
     ) -> Vec<u8> {
         {
-            let protocols = self.shared.protocols.read().unwrap();
+            let protocols = crate::read(&self.shared.protocols);
             if protocols.contains_key(protocol_name) {
                 self.logger().info(&format!(
                     "extDB3: Error Protocol Name Already Taken: {protocol_name}"
@@ -548,7 +562,7 @@ impl Ext {
                 }
             }
             Some(db_id) => {
-                let pool = self.shared.pools.read().unwrap().get(db_id).cloned();
+                let pool = crate::read(&self.shared.pools).get(db_id).cloned();
                 let Some(pool) = pool else {
                     // Original init() fails when the database is unknown.
                     return b"[0,\"Failed to Load Protocol\"]".to_vec();
@@ -567,11 +581,7 @@ impl Ext {
         };
         match built {
             Ok(p) => {
-                self.shared
-                    .protocols
-                    .write()
-                    .unwrap()
-                    .insert(protocol_name.to_string(), p);
+                crate::write(&self.shared.protocols).insert(protocol_name.to_string(), p);
                 b"[1]".to_vec()
             }
             Err(AddProtoError::Unknown) => {
@@ -614,9 +624,27 @@ impl Ext {
                 .info("extDB3: SQL_CUSTOM: Missing Config Parameter");
             return None;
         }
+        // The init path must stay inside sql_custom/: reject absolute and
+        // parent-escaping paths (Rust `join` with an absolute path would
+        // otherwise discard `dir` — the C++ concatenation could not).
+        // Plain relative subpaths (e.g. `sub/custom.ini`) remain allowed.
+        let rel = Path::new(init_data);
+        let escapes = rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::RootDir | Component::Prefix(_) | Component::ParentDir
+                )
+            });
+        if escapes {
+            self.logger().info(&format!(
+                "extDB3: SQL_CUSTOM: rejected filename: {init_data}"
+            ));
+            return None;
+        }
         let dir = self.shared.base_path.join("sql_custom");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(init_data);
+        let path = dir.join(rel);
         if !path.is_file() {
             self.logger().info(&format!(
                 "extDB3: SQL_CUSTOM: {} doesn't exist",
@@ -626,10 +654,14 @@ impl Ext {
         }
         let loaded = sql_custom::load_from_path(&path)?;
         {
-            let mut total = self.shared.custom_stmt_total.lock().unwrap();
-            *total += loaded.prepared_count;
-            let size = (*total).max(64);
-            *self.shared.stmt_cache_size.lock().unwrap() = size;
+            let total = self
+                .shared
+                .custom_stmt_total
+                .fetch_add(loaded.prepared_count, Ordering::Relaxed)
+                + loaded.prepared_count;
+            self.shared
+                .stmt_cache_size
+                .store(total.max(64), Ordering::Relaxed);
         }
         Some(Arc::new(SqlCustomProtocol::new(pool, loaded)))
     }
@@ -639,9 +671,19 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn system_call(&self, input: &[u8], limit: usize) -> Vec<u8> {
-        let tokens: Vec<&[u8]> = input.split(|b| *b == b':').collect();
-        let eq = |i: usize, s: &[u8]| tokens.get(i).map(|t| *t == s).unwrap_or(false);
-        let locked = self.lock.lock().unwrap().locked;
+        // Stack token list: at most six tokens are ever inspected, but the
+        // full count is preserved so >6-token inputs still take the
+        // invalid-format path exactly as before.
+        let mut items: [&[u8]; 6] = [&[]; 6];
+        let mut token_count = 0usize;
+        for token in input.split(|b| *b == b':') {
+            if token_count < 6 {
+                items[token_count] = token;
+            }
+            token_count += 1;
+        }
+        let eq = |i: usize, s: &[u8]| items.get(i).map(|t| *t == s).unwrap_or(false);
+        let locked = crate::lock(&self.lock).locked;
         let invalid = |ext: &Ext| -> Vec<u8> {
             ext.logger().info(&format!(
                 "extDB3: Error Invalid Format: {}",
@@ -651,49 +693,56 @@ impl Ext {
         };
 
         // Always allowed (locked or not).
-        if eq(1, b"VERSION") && tokens.len() == 2 {
+        if eq(1, b"VERSION") && token_count == 2 {
             return EXTDB_VERSION.as_bytes().to_vec();
         }
-        if eq(1, b"LOCK_STATUS") && tokens.len() == 2 {
+        if eq(1, b"LOCK_STATUS") && token_count == 2 {
             return if locked {
                 b"[1]".to_vec()
             } else {
                 b"[0]".to_vec()
             };
         }
-        if eq(1, b"LOCAL_TIME") && tokens.len() == 2 {
+        if eq(1, b"LOCAL_TIME") && token_count == 2 {
             return timeutil::local_time(None);
         }
-        if eq(1, b"UTC_TIME") && tokens.len() == 2 {
+        if eq(1, b"UTC_TIME") && token_count == 2 {
             return timeutil::utc_time(None);
         }
-        if eq(1, b"LOCAL_TIME") && tokens.len() == 3 {
-            return timeutil::local_time(Some(tokens[2]));
+        if eq(1, b"LOCAL_TIME") && token_count == 3 {
+            return timeutil::local_time(Some(items[2]));
         }
-        if eq(1, b"UTC_TIME") && tokens.len() == 3 {
-            return timeutil::utc_time(Some(tokens[2]));
+        if eq(1, b"UTC_TIME") && token_count == 3 {
+            return timeutil::utc_time(Some(items[2]));
         }
-        if tokens.len() == 3 && eq(1, b"UPTIME") {
-            return timeutil::uptime(self.uptime_start, tokens[2]);
+        if token_count == 3 && eq(1, b"UPTIME") {
+            return timeutil::uptime(self.uptime_start, items[2]);
         }
         // Deliberate fix: UPTIME2 also accepted unlocked (original: locked only).
-        if tokens.len() == 3 && eq(1, b"UPTIME2") {
-            return timeutil::uptime2(self.uptime_start, tokens[2]);
+        if token_count == 3 && eq(1, b"UPTIME2") {
+            return timeutil::uptime2(self.uptime_start, items[2]);
         }
-        if tokens.len() == 4 && eq(1, b"DATEADD") {
-            return timeutil::dateadd(tokens[2], tokens[3]);
+        if token_count == 4 && eq(1, b"DATEADD") {
+            return timeutil::dateadd(items[2], items[3]);
         }
 
         if locked {
-            if eq(1, b"UNLOCK") && tokens.len() == 2 {
+            if eq(1, b"UNLOCK") && token_count == 2 {
                 return b"[0]".to_vec();
             }
-            if eq(1, b"UNLOCK") && tokens.len() == 3 {
-                let mut lock = self.lock.lock().unwrap();
-                let code = String::from_utf8_lossy(tokens[2]).into_owned();
-                if !lock.code.is_empty() && lock.code == code {
-                    lock.code.clear();
-                    lock.locked = false;
+            if eq(1, b"UNLOCK") && token_count == 3 {
+                let code = String::from_utf8_lossy(items[2]).into_owned();
+                let unlocked = {
+                    let mut lock = crate::lock(&self.lock);
+                    if !lock.code.is_empty() && lock.code == code {
+                        lock.code.clear();
+                        lock.locked = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if unlocked {
                     self.logger().info("extDB3: UnLocked");
                     return b"[1]".to_vec();
                 }
@@ -703,12 +752,14 @@ impl Ext {
         }
 
         // Unlocked-only commands.
-        match tokens.len() {
+        match token_count {
             2 => {
                 if eq(1, b"LOCK") {
-                    let mut lock = self.lock.lock().unwrap();
-                    lock.locked = true;
-                    lock.code.clear();
+                    {
+                        let mut lock = crate::lock(&self.lock);
+                        lock.locked = true;
+                        lock.code.clear();
+                    }
                     self.logger().info("extDB3: Locked");
                     b"[1]".to_vec()
                 } else if eq(1, b"UNLOCK") {
@@ -729,13 +780,16 @@ impl Ext {
             }
             3 => {
                 if eq(1, b"ADD_DATABASE") {
-                    let section = String::from_utf8_lossy(tokens[2]).into_owned();
+                    let section = String::from_utf8_lossy(items[2]).into_owned();
                     let id = section.clone();
                     self.connect_database(&section, &id)
                 } else if eq(1, b"LOCK") {
-                    let mut lock = self.lock.lock().unwrap();
-                    lock.locked = true;
-                    lock.code = String::from_utf8_lossy(tokens[2]).into_owned();
+                    let code = String::from_utf8_lossy(items[2]).into_owned();
+                    {
+                        let mut lock = crate::lock(&self.lock);
+                        lock.locked = true;
+                        lock.code = code;
+                    }
                     self.logger().info("extDB3: Locked");
                     b"[1]".to_vec()
                 } else {
@@ -744,12 +798,12 @@ impl Ext {
             }
             4 => {
                 if eq(1, b"ADD_DATABASE") {
-                    let section = String::from_utf8_lossy(tokens[2]).into_owned();
-                    let id = String::from_utf8_lossy(tokens[3]).into_owned();
+                    let section = String::from_utf8_lossy(items[2]).into_owned();
+                    let id = String::from_utf8_lossy(items[3]).into_owned();
                     self.connect_database(&section, &id)
                 } else if eq(1, b"ADD_PROTOCOL") {
-                    let proto = String::from_utf8_lossy(tokens[2]).into_owned();
-                    let name = String::from_utf8_lossy(tokens[3]).into_owned();
+                    let proto = String::from_utf8_lossy(items[2]).into_owned();
+                    let name = String::from_utf8_lossy(items[3]).into_owned();
                     self.add_protocol(None, &proto, &name, "")
                 } else {
                     invalid(self)
@@ -757,14 +811,14 @@ impl Ext {
             }
             5 => {
                 if eq(1, b"ADD_PROTOCOL") {
-                    let proto = String::from_utf8_lossy(tokens[2]).into_owned();
-                    let name = String::from_utf8_lossy(tokens[3]).into_owned();
-                    let init = String::from_utf8_lossy(tokens[4]).into_owned();
+                    let proto = String::from_utf8_lossy(items[2]).into_owned();
+                    let name = String::from_utf8_lossy(items[3]).into_owned();
+                    let init = String::from_utf8_lossy(items[4]).into_owned();
                     self.add_protocol(None, &proto, &name, &init)
                 } else if eq(1, b"ADD_DATABASE_PROTOCOL") {
-                    let db = String::from_utf8_lossy(tokens[2]).into_owned();
-                    let proto = String::from_utf8_lossy(tokens[3]).into_owned();
-                    let name = String::from_utf8_lossy(tokens[4]).into_owned();
+                    let db = String::from_utf8_lossy(items[2]).into_owned();
+                    let proto = String::from_utf8_lossy(items[3]).into_owned();
+                    let name = String::from_utf8_lossy(items[4]).into_owned();
                     self.add_protocol(Some(&db), &proto, &name, "")
                 } else {
                     invalid(self)
@@ -772,10 +826,10 @@ impl Ext {
             }
             6 => {
                 if eq(1, b"ADD_DATABASE_PROTOCOL") {
-                    let db = String::from_utf8_lossy(tokens[2]).into_owned();
-                    let proto = String::from_utf8_lossy(tokens[3]).into_owned();
-                    let name = String::from_utf8_lossy(tokens[4]).into_owned();
-                    let init = String::from_utf8_lossy(tokens[5]).into_owned();
+                    let db = String::from_utf8_lossy(items[2]).into_owned();
+                    let proto = String::from_utf8_lossy(items[3]).into_owned();
+                    let name = String::from_utf8_lossy(items[4]).into_owned();
+                    let init = String::from_utf8_lossy(items[5]).into_owned();
                     self.add_protocol(Some(&db), &proto, &name, &init)
                 } else {
                     invalid(self)
@@ -830,14 +884,14 @@ fn worker_loop(rx: Arc<Mutex<Receiver<Job>>>, shared: Arc<Shared>) {
         // `Receiver` is not `Sync`; the mutex is held only across `recv`
         // (one waiter at a time), never across job execution.
         let job = {
-            let guard = rx.lock().unwrap();
+            let guard = crate::lock(&rx);
             match guard.recv() {
                 Ok(j) => j,
                 Err(_) => return, // channel closed: shutdown
             }
         };
         let protocol = {
-            let protocols = shared.protocols.read().unwrap();
+            let protocols = crate::read(&shared.protocols);
             protocols.get(&job.protocol_name).cloned()
         };
         let result = match protocol {
@@ -845,7 +899,7 @@ fn worker_loop(rx: Arc<Mutex<Receiver<Job>>>, shared: Arc<Shared>) {
             None => b"[0,\"Error Unknown Protocol\"]".to_vec(),
         };
         if let Some(id) = job.unique_id {
-            shared.results.lock().unwrap().insert(
+            crate::lock(&shared.results).insert(
                 id,
                 StoredResult {
                     wait: false,
@@ -990,8 +1044,7 @@ mod tests {
             "[Main]\nVersion = 1\n{extra_main}\n[Log]\nFlush = true\n[Database]\nIP = 127.0.0.1\nPort = 1\nUsername = u\nPassword = p\nDatabase = d\n"
         );
         let ini = IniFile::parse(&ini_text).unwrap();
-        let ext = Ext::from_parts(ini, base, None);
-        ext
+        Ext::from_parts(ini, base, None)
     }
 
     struct EchoProtocol;
@@ -1255,7 +1308,10 @@ mod tests {
         let base = temp_base("threads");
         let logger = Arc::new(Logger::new(&base.join("t.log"), true));
         let auto = resolve_threads(&ini, &logger);
-        assert!(auto >= 2 && auto % 2 == 0, "auto = 2*cores, got {auto}");
+        assert!(
+            auto >= 2 && auto.is_multiple_of(2),
+            "auto = 2*cores, got {auto}"
+        );
         let ini = IniFile::parse("[Main]\nVersion = 1\nThread = 4\n").unwrap();
         assert_eq!(resolve_threads(&ini, &logger), 4);
         let ini = IniFile::parse("[Main]\nVersion = 1\nThreads = 3\nThread = 4\n").unwrap();

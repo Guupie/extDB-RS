@@ -39,13 +39,15 @@ pub fn parse_leading_i64(bytes: &[u8]) -> Option<i64> {
 
 /// BE GUID for a numeric SteamID64.
 pub fn beguid_from_steam_id(steam_id: i64) -> String {
-    let mut buf = Vec::with_capacity(10);
-    buf.extend_from_slice(b"BE");
-    buf.extend_from_slice(&steam_id.to_le_bytes());
-    let digest = Md5::digest(&buf);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 10];
+    buf[..2].copy_from_slice(b"BE");
+    buf[2..].copy_from_slice(&steam_id.to_le_bytes());
+    let digest = Md5::digest(buf);
     let mut out = String::with_capacity(32);
     for byte in digest.iter() {
-        out.push_str(&format!("{byte:02x}"));
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0F) as usize] as char);
     }
     out
 }

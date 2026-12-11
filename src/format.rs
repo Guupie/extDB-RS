@@ -13,6 +13,8 @@
 use crate::beguid::{beguid_from_str, parse_leading_i64};
 use crate::db::ColumnType;
 use mysql::Value;
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 /// Shared `sql_option` struct (port of `mariaDB/abstract.h`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -54,57 +56,126 @@ pub enum InputValue {
 // Byte helpers
 // ---------------------------------------------------------------------------
 
-/// Non-overlapping left-to-right replace (Boost `replace_all` semantics).
-pub fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
-    if needle.is_empty() {
-        return haystack.to_vec();
+fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len().saturating_sub(from) {
+        return None;
     }
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut i = 0;
-    while i < haystack.len() {
-        if haystack[i..].starts_with(needle) {
-            out.extend_from_slice(replacement);
-            i += needle.len();
-        } else {
-            out.push(haystack[i]);
-            i += 1;
+    if needle.len() == 1 {
+        haystack[from..]
+            .iter()
+            .position(|b| *b == needle[0])
+            .map(|p| from + p)
+    } else {
+        haystack[from..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|p| from + p)
+    }
+}
+
+/// Cow replace core: borrows `haystack` unchanged when `needle` is absent
+/// (the common case for quote transforms), allocates once otherwise.
+fn replace_in_cow<'a>(haystack: Cow<'a, [u8]>, needle: &[u8], replacement: &[u8]) -> Cow<'a, [u8]> {
+    if needle.is_empty() || needle == replacement {
+        return haystack;
+    }
+    let Some(first) = find_subslice(&haystack, needle, 0) else {
+        return haystack;
+    };
+    let mut out = Vec::with_capacity(haystack.len() + replacement.len());
+    let mut cursor = 0usize;
+    let mut pos = first;
+    loop {
+        out.extend_from_slice(&haystack[cursor..pos]);
+        out.extend_from_slice(replacement);
+        let after = pos + needle.len();
+        match find_subslice(&haystack, needle, after) {
+            Some(next) => {
+                cursor = after;
+                pos = next;
+            }
+            None => {
+                out.extend_from_slice(&haystack[after..]);
+                return Cow::Owned(out);
+            }
         }
     }
-    out
+}
+
+/// Non-overlapping left-to-right replace (Boost `replace_all` semantics).
+pub fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    replace_in_cow(Cow::Borrowed(haystack), needle, replacement).into_owned()
+}
+
+/// Cow erase core: borrows unchanged when no needle byte is present.
+/// Returns `(result, changed)`.
+fn erase_any_cow<'a>(haystack: Cow<'a, [u8]>, needle_set: &[u8]) -> (Cow<'a, [u8]>, bool) {
+    if needle_set.is_empty() || !contains_any_byte(&haystack, needle_set) {
+        return (haystack, false);
+    }
+    let out = if needle_set.len() > 8 {
+        // Large strip sets: one stack lookup table, single pass.
+        let mut table = [false; 256];
+        for &b in needle_set {
+            table[b as usize] = true;
+        }
+        haystack
+            .iter()
+            .copied()
+            .filter(|b| !table[*b as usize])
+            .collect()
+    } else {
+        haystack
+            .iter()
+            .copied()
+            .filter(|b| !needle_set.contains(b))
+            .collect()
+    };
+    (Cow::Owned(out), true)
 }
 
 pub fn erase_all_bytes(haystack: &[u8], needle: &[u8]) -> Vec<u8> {
-    if needle.is_empty() {
-        return haystack.to_vec();
-    }
-    let mut out = haystack.to_vec();
-    for &b in needle {
-        out.retain(|x| *x != b);
-    }
-    out
+    erase_any_cow(Cow::Borrowed(haystack), needle)
+        .0
+        .into_owned()
 }
 
 pub fn contains_any_byte(haystack: &[u8], needle_set: &[u8]) -> bool {
     haystack.iter().any(|b| needle_set.contains(b))
 }
 
+fn escape_replacement(b: u8) -> Option<&'static [u8]> {
+    Some(match b {
+        0 => b"\\0",
+        b'\n' => b"\\n",
+        b'\r' => b"\\r",
+        b'\\' => b"\\\\",
+        b'\'' => b"\\'",
+        b'"' => b"\\\"",
+        0x1A => b"\\Z",
+        _ => return None,
+    })
+}
+
 /// Manual byte escaping for utf8mb4 text queries:
 /// `\0 \n \r \\ \' \" \Z` (all ASCII, safe for multibyte UTF-8 content).
-pub fn mysql_escape_bytes(input: &[u8]) -> Vec<u8> {
+/// Cow core: borrows unchanged when no byte needs escaping.
+fn mysql_escape_cow<'a>(input: Cow<'a, [u8]>) -> Cow<'a, [u8]> {
+    if !input.iter().any(|b| escape_replacement(*b).is_some()) {
+        return input;
+    }
     let mut out = Vec::with_capacity(input.len() + 8);
-    for &b in input {
-        match b {
-            0 => out.extend_from_slice(b"\\0"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\'' => out.extend_from_slice(b"\\'"),
-            b'"' => out.extend_from_slice(b"\\\""),
-            0x1A => out.extend_from_slice(b"\\Z"),
-            _ => out.push(b),
+    for &b in input.iter() {
+        match escape_replacement(b) {
+            Some(rep) => out.extend_from_slice(rep),
+            None => out.push(b),
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+pub fn mysql_escape_bytes(input: &[u8]) -> Vec<u8> {
+    mysql_escape_cow(Cow::Borrowed(input)).into_owned()
 }
 
 fn wrap(data: &[u8], quote: u8) -> Vec<u8> {
@@ -113,6 +184,71 @@ fn wrap(data: &[u8], quote: u8) -> Vec<u8> {
     out.extend_from_slice(data);
     out.push(quote);
     out
+}
+
+fn wrap_cow<'a>(data: Cow<'a, [u8]>, quote: u8) -> Cow<'a, [u8]> {
+    Cow::Owned(wrap(&data, quote))
+}
+
+// ---------------------------------------------------------------------------
+// Allocation-free scalar formatting (shared by hot paths and the logger)
+// ---------------------------------------------------------------------------
+
+/// Append `v` in decimal without allocating (stack digit buffer).
+pub(crate) fn push_u64(out: &mut Vec<u8>, v: u64) {
+    let mut buf = [0u8; 20];
+    let mut n = v;
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Append `v` in decimal without allocating.
+pub(crate) fn push_i64(out: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(b'-');
+        push_u64(out, v.unsigned_abs());
+    } else {
+        push_u64(out, v as u64);
+    }
+}
+
+/// Append `[a,b,…]` SQF array text for `vals` (empty slice → `[]`).
+pub(crate) fn push_int_array(out: &mut Vec<u8>, vals: &[i64]) {
+    out.push(b'[');
+    for (i, v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        push_i64(out, *v);
+    }
+    out.push(b']');
+}
+
+/// `fmt::Write` adapter over a byte vec (float `Display` streams straight
+/// into the destination with no intermediate `String`).
+struct VecWriter<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for VecWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+pub(crate) fn push_f32(out: &mut Vec<u8>, v: f32) {
+    let _ = write!(VecWriter(out), "{v}");
+}
+
+pub(crate) fn push_f64(out: &mut Vec<u8>, v: f64) {
+    let _ = write!(VecWriter(out), "{v}");
 }
 
 // ---------------------------------------------------------------------------
@@ -130,19 +266,26 @@ pub fn parse_time_token(token: &[u8]) -> Result<(u16, u8, u8, u8, u8, u8), Trans
     while !s.is_empty() && matches!(s[s.len() - 1], b'"' | b'\'' | b']') {
         s = &s[..s.len() - 1];
     }
-    let mut parts: Vec<i64> = Vec::new();
+    // Stack array; extra parts are still parsed (and can fail) exactly as
+    // the previous Vec version did, only the first six are kept.
+    let mut parts = [0i64; 6];
+    let mut count = 0usize;
     for part in s.split(|b| *b == b',') {
         if part.is_empty() {
             return Err(TransformError::Ext("Invalid Time Format".into()));
         }
-        parts.push(parse_leading_i64(part).ok_or_else(|| {
+        let value = parse_leading_i64(part).ok_or_else(|| {
             TransformError::Ext(format!(
                 "Invalid Time Format: {}",
                 String::from_utf8_lossy(token)
             ))
-        })?);
+        })?;
+        if count < 6 {
+            parts[count] = value;
+        }
+        count += 1;
     }
-    if parts.len() != 6 {
+    if count != 6 {
         return Err(TransformError::Ext("Invalid Time Format".into()));
     }
     let (y, mo, d, h, mi, se) = (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]);
@@ -182,71 +325,95 @@ pub fn transform_input(
     strip_mode: i32,
     prepared: bool,
 ) -> Result<InputValue, TransformError> {
-    let mut buf = token.to_vec();
+    match transform_input_cow(token, opt, strip_chars, strip_mode, prepared)? {
+        InputCow::Text(buf) => Ok(InputValue::Text(buf.into_owned())),
+        InputCow::Null => Ok(InputValue::Null),
+        InputCow::DateTime(y, mo, d, h, mi, se) => Ok(InputValue::DateTime(y, mo, d, h, mi, se)),
+    }
+}
+
+enum InputCow<'a> {
+    Text(Cow<'a, [u8]>),
+    Null,
+    DateTime(u16, u8, u8, u8, u8, u8),
+}
+
+/// Cow core of [`transform_input`]: unchanged tokens stay borrowed; each
+/// step allocates only if it actually changes the bytes.
+fn transform_input_cow<'a>(
+    token: &'a [u8],
+    opt: &SqlOption,
+    strip_chars: &[u8],
+    strip_mode: i32,
+    prepared: bool,
+) -> Result<InputCow<'a>, TransformError> {
+    let mut buf: Cow<'a, [u8]> = Cow::Borrowed(token);
     if opt.strip {
-        let stripped = erase_all_bytes(&buf, strip_chars);
-        if stripped != buf {
+        let (stripped, changed) = erase_any_cow(buf, strip_chars);
+        if changed {
             if strip_mode == 2 {
                 return Err(TransformError::StripFound);
             }
             buf = stripped;
+        } else {
+            buf = stripped;
         }
     }
     if opt.beguid_convert {
-        buf = beguid_from_str(&buf).into_bytes();
+        buf = Cow::Owned(beguid_from_str(&buf).into_bytes());
     }
     if opt.bool_convert {
         // Directionality is intentional in the original and preserved:
         // text mode "1"->true / else false; prepared mode "true"->1 / else 0.
         buf = if prepared {
             if buf.eq_ignore_ascii_case(b"true") {
-                b"1".to_vec()
+                Cow::Borrowed(b"1")
             } else {
-                b"0".to_vec()
+                Cow::Borrowed(b"0")
             }
-        } else if buf == b"1" {
-            b"true".to_vec()
+        } else if *buf == *b"1" {
+            Cow::Borrowed(b"true")
         } else {
-            b"false".to_vec()
+            Cow::Borrowed(b"false")
         };
     }
     let mut is_null = false;
     if opt.null_convert && buf.is_empty() {
         is_null = true;
         if !prepared {
-            buf = b"NULL".to_vec();
+            buf = Cow::Borrowed(b"NULL");
         }
     }
     if opt.string_remove_escape_quotes {
-        buf = replace_all_bytes(&buf, b"\"\"", b"\"");
+        buf = replace_in_cow(buf, b"\"\"", b"\"");
     }
     if opt.string_add_escape_quotes {
-        buf = replace_all_bytes(&buf, b"\"", b"\"\"");
+        buf = replace_in_cow(buf, b"\"", b"\"\"");
     }
     if opt.string_remove_quotes {
-        buf = erase_all_bytes(&buf, b"\"'");
+        buf = erase_any_cow(buf, b"\"'").0;
     }
     if opt.stringify {
-        buf = wrap(&buf, b'"');
+        buf = wrap_cow(buf, b'"');
     }
     if opt.stringify2 {
-        buf = wrap(&buf, b'\'');
+        buf = wrap_cow(buf, b'\'');
     }
     if opt.time_convert {
         let dt = parse_time_token(&buf)?;
         return Ok(if prepared {
-            InputValue::DateTime(dt.0, dt.1, dt.2, dt.3, dt.4, dt.5)
+            InputCow::DateTime(dt.0, dt.1, dt.2, dt.3, dt.4, dt.5)
         } else {
-            InputValue::Text(format_time_literal(dt))
+            InputCow::Text(Cow::Owned(format_time_literal(dt)))
         });
     }
     if !prepared && opt.mysql_escape {
-        buf = mysql_escape_bytes(&buf);
+        buf = mysql_escape_cow(buf);
     }
     if prepared && is_null {
-        return Ok(InputValue::Null);
+        return Ok(InputCow::Null);
     }
-    Ok(InputValue::Text(buf))
+    Ok(InputCow::Text(buf))
 }
 
 // ---------------------------------------------------------------------------
@@ -263,42 +430,51 @@ pub fn transform_output(
     strip_chars: &[u8],
     strip_mode: i32,
 ) -> Result<Vec<u8>, TransformError> {
-    let mut buf = raw.to_vec();
+    Ok(transform_output_cow(Cow::Borrowed(raw), opt, strip_chars, strip_mode)?.into_owned())
+}
+
+/// Cow core of [`transform_output`]: borrows `raw` when no option changes
+/// it, so the per-cell hot path copies exactly once (into the output).
+pub(crate) fn transform_output_cow<'a>(
+    raw: Cow<'a, [u8]>,
+    opt: &SqlOption,
+    strip_chars: &[u8],
+    strip_mode: i32,
+) -> Result<Cow<'a, [u8]>, TransformError> {
+    let mut buf = raw;
     if opt.strip {
-        let stripped = erase_all_bytes(&buf, strip_chars);
-        if stripped != buf {
-            if strip_mode == 2 {
-                return Err(TransformError::Ext(
-                    "Bad Character detected from database query".into(),
-                ));
-            }
-            buf = stripped;
+        let (stripped, changed) = erase_any_cow(buf, strip_chars);
+        if changed && strip_mode == 2 {
+            return Err(TransformError::Ext(
+                "Bad Character detected from database query".into(),
+            ));
         }
+        buf = stripped;
     }
     if opt.beguid_convert {
-        buf = beguid_from_str(&buf).into_bytes();
+        buf = Cow::Owned(beguid_from_str(&buf).into_bytes());
     }
     if opt.bool_convert {
-        buf = if buf == b"1" {
-            b"true".to_vec()
+        buf = if *buf == *b"1" {
+            Cow::Borrowed(b"true")
         } else {
-            b"false".to_vec()
+            Cow::Borrowed(b"false")
         };
     }
     if opt.string_remove_escape_quotes {
-        buf = replace_all_bytes(&buf, b"\"\"", b"\"");
+        buf = replace_in_cow(buf, b"\"\"", b"\"");
     }
     if opt.string_add_escape_quotes {
-        buf = replace_all_bytes(&buf, b"\"", b"\"\"");
+        buf = replace_in_cow(buf, b"\"", b"\"\"");
     }
     if opt.string_remove_quotes {
-        buf = erase_all_bytes(&buf, b"\"'");
+        buf = erase_any_cow(buf, b"\"'").0;
     }
     if opt.stringify {
-        buf = wrap(&buf, b'"');
+        buf = wrap_cow(buf, b'"');
     }
     if opt.stringify2 {
-        buf = wrap(&buf, b'\'');
+        buf = wrap_cow(buf, b'\'');
     }
     Ok(buf)
 }
@@ -317,95 +493,40 @@ pub enum CellKind {
 }
 
 fn fmt_ints(vals: &[i64]) -> Vec<u8> {
-    let mut s = String::from("[");
-    for (i, v) in vals.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
+    let mut out = Vec::with_capacity(16);
+    push_int_array(&mut out, vals);
+    out
+}
+
+/// Date/time array components held on the stack (never heap-allocated on
+/// the per-cell hot path); `len == 0` renders as `[]` (zero dates).
+#[derive(Debug, Clone, Copy)]
+struct SmallInts {
+    vals: [i64; 6],
+    len: u8,
+}
+
+impl SmallInts {
+    fn empty() -> SmallInts {
+        SmallInts {
+            vals: [0; 6],
+            len: 0,
         }
-        s.push_str(&v.to_string());
     }
-    s.push(']');
-    s.into_bytes()
+    fn from_slice(vals: &[i64]) -> SmallInts {
+        let mut arr = [0i64; 6];
+        arr[..vals.len()].copy_from_slice(vals);
+        SmallInts {
+            vals: arr,
+            len: vals.len() as u8,
+        }
+    }
+    fn as_slice(&self) -> &[i64] {
+        &self.vals[..self.len as usize]
+    }
 }
 
-fn parse_leading_u32(bytes: &[u8]) -> Option<u32> {
-    let v = parse_leading_i64(bytes)?;
-    if v < 0 || v > u32::MAX as i64 {
-        return None;
-    }
-    Some(v as u32)
-}
-
-fn parse_date_text(bytes: &[u8]) -> Vec<u8> {
-    let parts: Vec<&[u8]> = bytes.split(|b| *b == b'-').collect();
-    if parts.len() != 3 {
-        return b"[]".to_vec();
-    }
-    let (y, m, d) = match (
-        parse_leading_u32(parts[0]),
-        parse_leading_u32(parts[1]),
-        parse_leading_u32(parts[2]),
-    ) {
-        (Some(y), Some(m), Some(d)) => (y, m, d),
-        _ => return b"[]".to_vec(),
-    };
-    if y == 0 && m == 0 && d == 0 {
-        return b"[]".to_vec();
-    }
-    fmt_ints(&[y as i64, m as i64, d as i64])
-}
-
-fn parse_datetime_text(bytes: &[u8]) -> Vec<u8> {
-    let mut split = bytes.splitn(2, |b| *b == b' ' || *b == b'T');
-    let date_part = split.next().unwrap_or(&[]);
-    let time_part = match split.next() {
-        Some(t) => t,
-        None => return b"[]".to_vec(),
-    };
-    let dparts: Vec<&[u8]> = date_part.split(|b| *b == b'-').collect();
-    let tparts: Vec<&[u8]> = time_part.split(|b| *b == b':').collect();
-    if dparts.len() != 3 || tparts.len() < 3 {
-        return b"[]".to_vec();
-    }
-    let parsed = (
-        parse_leading_u32(dparts[0]),
-        parse_leading_u32(dparts[1]),
-        parse_leading_u32(dparts[2]),
-        parse_leading_u32(tparts[0]),
-        parse_leading_u32(tparts[1]),
-        parse_leading_u32(tparts[2]),
-    );
-    let (y, m, d, h, mi, se) = match parsed {
-        (Some(y), Some(m), Some(d), Some(h), Some(mi), Some(se)) => (y, m, d, h, mi, se),
-        _ => return b"[]".to_vec(),
-    };
-    if y == 0 && m == 0 && d == 0 {
-        return b"[]".to_vec();
-    }
-    fmt_ints(&[y as i64, m as i64, d as i64, h as i64, mi as i64, se as i64])
-}
-
-fn parse_time_text(bytes: &[u8]) -> Vec<u8> {
-    let (neg, rest) = match bytes.first() {
-        Some(b'-') => (true, &bytes[1..]),
-        _ => (false, bytes),
-    };
-    let parts: Vec<&[u8]> = rest.split(|b| *b == b':').collect();
-    if parts.len() != 3 {
-        return b"[]".to_vec();
-    }
-    let (h, m, s) = match (
-        parse_leading_u32(parts[0]),
-        parse_leading_u32(parts[1]),
-        parse_leading_u32(parts[2]),
-    ) {
-        (Some(h), Some(m), Some(s)) => (h, m, s),
-        _ => return b"[]".to_vec(),
-    };
-    time_array_impl(neg, h as i64, m as i64, s as i64)
-}
-
-fn time_array_impl(neg: bool, total_hours: i64, minutes: i64, seconds: i64) -> Vec<u8> {
+fn time_vals(neg: bool, total_hours: i64, minutes: i64, seconds: i64) -> SmallInts {
     let (mut h, mut m, mut s) = (total_hours, minutes, seconds);
     if neg {
         if h != 0 {
@@ -416,103 +537,302 @@ fn time_array_impl(neg: bool, total_hours: i64, minutes: i64, seconds: i64) -> V
             s = -s;
         }
     }
-    fmt_ints(&[h, m, s])
+    SmallInts::from_slice(&[h, m, s])
 }
 
-/// Unified raw cell classification from a driver value + column type.
-pub fn cell_kind(col: ColumnType, value: &Value) -> CellKind {
+fn parse_leading_u32(bytes: &[u8]) -> Option<u32> {
+    let v = parse_leading_i64(bytes)?;
+    if v < 0 || v > u32::MAX as i64 {
+        return None;
+    }
+    Some(v as u32)
+}
+
+fn parse_date_vals(bytes: &[u8]) -> SmallInts {
+    let mut it = bytes.split(|b| *b == b'-');
+    let (Some(p0), Some(p1), Some(p2)) = (it.next(), it.next(), it.next()) else {
+        return SmallInts::empty();
+    };
+    if it.next().is_some() {
+        return SmallInts::empty();
+    }
+    let (y, m, d) = match (
+        parse_leading_u32(p0),
+        parse_leading_u32(p1),
+        parse_leading_u32(p2),
+    ) {
+        (Some(y), Some(m), Some(d)) => (y, m, d),
+        _ => return SmallInts::empty(),
+    };
+    if y == 0 && m == 0 && d == 0 {
+        return SmallInts::empty();
+    }
+    SmallInts::from_slice(&[y as i64, m as i64, d as i64])
+}
+
+fn parse_datetime_vals(bytes: &[u8]) -> SmallInts {
+    let Some(sep) = bytes.iter().position(|b| *b == b' ' || *b == b'T') else {
+        return SmallInts::empty();
+    };
+    let (date_part, time_part) = (&bytes[..sep], &bytes[sep + 1..]);
+    let mut dit = date_part.split(|b| *b == b'-');
+    let (Some(d0), Some(d1), Some(d2)) = (dit.next(), dit.next(), dit.next()) else {
+        return SmallInts::empty();
+    };
+    if dit.next().is_some() {
+        return SmallInts::empty();
+    }
+    // At least three time components; any further components are ignored,
+    // exactly as the previous `.len() < 3` check behaved.
+    let mut tit = time_part.split(|b| *b == b':');
+    let (Some(t0), Some(t1), Some(t2)) = (tit.next(), tit.next(), tit.next()) else {
+        return SmallInts::empty();
+    };
+    let parsed = (
+        parse_leading_u32(d0),
+        parse_leading_u32(d1),
+        parse_leading_u32(d2),
+        parse_leading_u32(t0),
+        parse_leading_u32(t1),
+        parse_leading_u32(t2),
+    );
+    let (y, m, d, h, mi, se) = match parsed {
+        (Some(y), Some(m), Some(d), Some(h), Some(mi), Some(se)) => (y, m, d, h, mi, se),
+        _ => return SmallInts::empty(),
+    };
+    if y == 0 && m == 0 && d == 0 {
+        return SmallInts::empty();
+    }
+    SmallInts::from_slice(&[y as i64, m as i64, d as i64, h as i64, mi as i64, se as i64])
+}
+
+fn parse_time_vals(bytes: &[u8]) -> SmallInts {
+    let (neg, rest) = match bytes.first() {
+        Some(b'-') => (true, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    let mut it = rest.split(|b| *b == b':');
+    let (Some(p0), Some(p1), Some(p2)) = (it.next(), it.next(), it.next()) else {
+        return SmallInts::empty();
+    };
+    if it.next().is_some() {
+        return SmallInts::empty();
+    }
+    let (h, m, s) = match (
+        parse_leading_u32(p0),
+        parse_leading_u32(p1),
+        parse_leading_u32(p2),
+    ) {
+        (Some(h), Some(m), Some(s)) => (h, m, s),
+        _ => return SmallInts::empty(),
+    };
+    time_vals(neg, h as i64, m as i64, s as i64)
+}
+
+/// Borrowed single-source cell classification for the append hot paths.
+/// `Text` borrows the driver's byte buffer; numerics stay typed so writers
+/// can format them with zero intermediate allocation.
+#[derive(Debug, Clone, Copy)]
+enum CellRef<'a> {
+    Null,
+    Text(&'a [u8]),
+    Array(SmallInts),
+    Int(i64),
+    UInt(u64),
+    Float(f32),
+    Double(f64),
+}
+
+fn resolve_cell<'a>(col: ColumnType, value: &'a Value) -> CellRef<'a> {
     use ColumnType::*;
     match value {
-        Value::NULL => CellKind::Null,
+        Value::NULL => CellRef::Null,
         Value::Date(y, mo, d, h, mi, se, _us) => {
             let zero_date = *y == 0 && *mo == 0 && *d == 0;
             match col {
                 MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => {
                     if zero_date {
-                        CellKind::Array(b"[]".to_vec())
+                        CellRef::Array(SmallInts::empty())
                     } else {
-                        CellKind::Array(fmt_ints(&[*y as i64, *mo as i64, *d as i64]))
+                        CellRef::Array(SmallInts::from_slice(&[*y as i64, *mo as i64, *d as i64]))
                     }
                 }
                 MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => {
-                    CellKind::Array(time_array_impl(false, *h as i64, *mi as i64, *se as i64))
+                    CellRef::Array(time_vals(false, *h as i64, *mi as i64, *se as i64))
                 }
                 _ => {
                     if zero_date {
-                        CellKind::Array(b"[]".to_vec())
+                        CellRef::Array(SmallInts::empty())
                     } else if col == MYSQL_TYPE_YEAR {
-                        CellKind::Text(y.to_string().into_bytes())
+                        CellRef::UInt(*y as u64)
                     } else {
-                        CellKind::Array(fmt_ints(&[
+                        CellRef::Array(SmallInts::from_slice(&[
                             *y as i64, *mo as i64, *d as i64, *h as i64, *mi as i64, *se as i64,
                         ]))
                     }
                 }
             }
         }
-        Value::Time(neg, days, h, m, s, _us) => CellKind::Array(time_array_impl(
+        Value::Time(neg, days, h, m, s, _us) => CellRef::Array(time_vals(
             *neg,
             (*days as i64) * 24 + *h as i64,
             *m as i64,
             *s as i64,
         )),
-        Value::Float(f) => CellKind::Text(format!("{f}").into_bytes()),
-        Value::Double(f) => CellKind::Text(format!("{f}").into_bytes()),
-        Value::Int(i) => CellKind::Text(i.to_string().into_bytes()),
-        Value::UInt(u) => CellKind::Text(u.to_string().into_bytes()),
+        Value::Float(f) => CellRef::Float(*f),
+        Value::Double(f) => CellRef::Double(*f),
+        Value::Int(i) => CellRef::Int(*i),
+        Value::UInt(u) => CellRef::UInt(*u),
         Value::Bytes(b) => match col {
-            MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => CellKind::Array(parse_date_text(b)),
+            MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => CellRef::Array(parse_date_vals(b)),
             MYSQL_TYPE_DATETIME
             | MYSQL_TYPE_DATETIME2
             | MYSQL_TYPE_TIMESTAMP
-            | MYSQL_TYPE_TIMESTAMP2 => CellKind::Array(parse_datetime_text(b)),
-            MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => CellKind::Array(parse_time_text(b)),
-            MYSQL_TYPE_FLOAT => match String::from_utf8_lossy(b).parse::<f32>() {
-                Ok(f) => CellKind::Text(format!("{f}").into_bytes()),
-                Err(_) => CellKind::Text(b.clone()),
+            | MYSQL_TYPE_TIMESTAMP2 => CellRef::Array(parse_datetime_vals(b)),
+            MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => CellRef::Array(parse_time_vals(b)),
+            MYSQL_TYPE_FLOAT => match std::str::from_utf8(b)
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok())
+            {
+                Some(f) => CellRef::Float(f),
+                None => CellRef::Text(b),
             },
-            MYSQL_TYPE_DOUBLE => match String::from_utf8_lossy(b).parse::<f64>() {
-                Ok(f) => CellKind::Text(format!("{f}").into_bytes()),
-                Err(_) => CellKind::Text(b.clone()),
+            MYSQL_TYPE_DOUBLE => match std::str::from_utf8(b)
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                Some(f) => CellRef::Double(f),
+                None => CellRef::Text(b),
             },
-            _ => CellKind::Text(b.clone()),
+            _ => CellRef::Text(b),
         },
     }
 }
 
-/// SQL-protocol cell formatting. `string_mode`: 1 → `"`-quote VAR_STRING,
-/// 2 → `'`-quote VAR_STRING, 0 → raw. NULL → `objNull` iff `null_obj`,
-/// else `""`. Empty strings are always `""` (never conflated with NULL).
-pub fn format_sql_cell(col: ColumnType, value: &Value, string_mode: u8, null_obj: bool) -> Vec<u8> {
-    match cell_kind(col, value) {
-        CellKind::Null => {
+fn push_numeric(out: &mut Vec<u8>, cell: &CellRef<'_>) {
+    match cell {
+        CellRef::Int(i) => push_i64(out, *i),
+        CellRef::UInt(u) => push_u64(out, *u),
+        CellRef::Float(f) => push_f32(out, *f),
+        CellRef::Double(f) => push_f64(out, *f),
+        _ => unreachable!("push_numeric on non-numeric cell"),
+    }
+}
+
+/// Unified raw cell classification from a driver value + column type.
+/// Compatibility wrapper over [`resolve_cell`] (owned form).
+pub fn cell_kind(col: ColumnType, value: &Value) -> CellKind {
+    match resolve_cell(col, value) {
+        CellRef::Null => CellKind::Null,
+        CellRef::Text(b) => CellKind::Text(b.to_vec()),
+        CellRef::Array(vals) => CellKind::Array(fmt_ints(vals.as_slice())),
+        numeric @ (CellRef::Int(_) | CellRef::UInt(_) | CellRef::Float(_) | CellRef::Double(_)) => {
+            let mut out = Vec::with_capacity(24);
+            push_numeric(&mut out, &numeric);
+            CellKind::Text(out)
+        }
+    }
+}
+
+/// Append an SQL-protocol cell directly to `out` (hot path: zero allocs).
+/// `string_mode`: 1 → `"`-quote VAR_STRING, 2 → `'`-quote VAR_STRING,
+/// 0 → raw. NULL → `objNull` iff `null_obj`, else `""`. Empty strings are
+/// always `""` (never conflated with NULL).
+pub(crate) fn append_sql_cell(
+    out: &mut Vec<u8>,
+    col: ColumnType,
+    value: &Value,
+    string_mode: u8,
+    null_obj: bool,
+) {
+    match resolve_cell(col, value) {
+        CellRef::Null => {
             if null_obj {
-                b"objNull".to_vec()
+                out.extend_from_slice(b"objNull");
             } else {
-                b"\"\"".to_vec()
+                out.extend_from_slice(b"\"\"");
             }
         }
-        CellKind::Array(a) => a,
-        CellKind::Text(t) => {
-            if t.is_empty() {
-                return b"\"\"".to_vec();
-            }
-            if col == ColumnType::MYSQL_TYPE_VAR_STRING {
-                match string_mode {
-                    1 => wrap(&t, b'"'),
-                    2 => wrap(&t, b'\''),
-                    _ => t,
-                }
+        CellRef::Array(vals) => push_int_array(out, vals.as_slice()),
+        CellRef::Text(b) => {
+            if b.is_empty() {
+                out.extend_from_slice(b"\"\"");
+            } else if col == ColumnType::MYSQL_TYPE_VAR_STRING && string_mode != 0 {
+                let quote = if string_mode == 1 { b'"' } else { b'\'' };
+                out.push(quote);
+                out.extend_from_slice(b);
+                out.push(quote);
             } else {
-                t
+                out.extend_from_slice(b);
+            }
+        }
+        numeric @ (CellRef::Int(_) | CellRef::UInt(_) | CellRef::Float(_) | CellRef::Double(_)) => {
+            // Preserve the legacy quoting rule for typed numerics too
+            // (only reachable with a VAR_STRING column type).
+            if col == ColumnType::MYSQL_TYPE_VAR_STRING && string_mode != 0 {
+                let quote = if string_mode == 1 { b'"' } else { b'\'' };
+                out.push(quote);
+                push_numeric(out, &numeric);
+                out.push(quote);
+            } else {
+                push_numeric(out, &numeric);
             }
         }
     }
 }
 
-/// SQL_CUSTOM cell formatting with output options. NULL handling first,
-/// date/time arrays pass through untransformed (as in the original),
-/// text runs through the output transforms.
+/// SQL-protocol cell formatting. Compatibility wrapper over
+/// [`append_sql_cell`].
+pub fn format_sql_cell(col: ColumnType, value: &Value, string_mode: u8, null_obj: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_sql_cell(&mut out, col, value, string_mode, null_obj);
+    out
+}
+
+/// Append a SQL_CUSTOM cell directly to `out` (hot path). `scratch` is a
+/// caller-owned reused buffer for formatting typed numerics before the
+/// output transforms run over them. NULL handling first, date/time arrays
+/// pass through untransformed, text runs through the output transforms.
+pub(crate) fn append_custom_cell(
+    out: &mut Vec<u8>,
+    col: ColumnType,
+    value: &Value,
+    opt: &SqlOption,
+    strip_chars: &[u8],
+    strip_mode: i32,
+    scratch: &mut Vec<u8>,
+) -> Result<(), TransformError> {
+    match resolve_cell(col, value) {
+        CellRef::Null => {
+            out.extend_from_slice(if opt.null_convert {
+                b"objNull"
+            } else {
+                b"\"\""
+            });
+            Ok(())
+        }
+        CellRef::Array(vals) => {
+            push_int_array(out, vals.as_slice());
+            Ok(())
+        }
+        CellRef::Text(b) => {
+            let transformed = transform_output_cow(Cow::Borrowed(b), opt, strip_chars, strip_mode)?;
+            out.extend_from_slice(&transformed);
+            Ok(())
+        }
+        numeric @ (CellRef::Int(_) | CellRef::UInt(_) | CellRef::Float(_) | CellRef::Double(_)) => {
+            scratch.clear();
+            push_numeric(scratch, &numeric);
+            let transformed =
+                transform_output_cow(Cow::Borrowed(scratch), opt, strip_chars, strip_mode)?;
+            out.extend_from_slice(&transformed);
+            Ok(())
+        }
+    }
+}
+
+/// SQL_CUSTOM cell formatting with output options. Compatibility wrapper
+/// over [`append_custom_cell`].
 pub fn format_custom_cell(
     col: ColumnType,
     value: &Value,
@@ -520,49 +840,81 @@ pub fn format_custom_cell(
     strip_chars: &[u8],
     strip_mode: i32,
 ) -> Result<Vec<u8>, TransformError> {
-    match cell_kind(col, value) {
-        CellKind::Null => Ok(if opt.null_convert {
-            b"objNull".to_vec()
-        } else {
-            b"\"\"".to_vec()
-        }),
-        CellKind::Array(a) => Ok(a),
-        CellKind::Text(t) => transform_output(&t, opt, strip_chars, strip_mode),
-    }
+    let mut out = Vec::new();
+    let mut scratch = Vec::new();
+    append_custom_cell(
+        &mut out,
+        col,
+        value,
+        opt,
+        strip_chars,
+        strip_mode,
+        &mut scratch,
+    )?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
 // Result assembly
 // ---------------------------------------------------------------------------
 
-/// Streams formatted rows into a `[1,[`-opened output buffer.
+/// Streams formatted rows into a `[1,[`-opened output buffer. Fields are
+/// written incrementally via [`RowWriter::field_with`] so hot paths never
+/// materialize a `Vec<Vec<u8>>` per row; a field that writes nothing is
+/// rendered as `""` (legacy empty-field rule).
 pub struct RowWriter<'a> {
     out: &'a mut Vec<u8>,
-    first: bool,
+    first_row: bool,
+    first_field: bool,
 }
 
 impl<'a> RowWriter<'a> {
     pub fn new(out: &'a mut Vec<u8>) -> RowWriter<'a> {
-        RowWriter { out, first: true }
+        RowWriter {
+            out,
+            first_row: true,
+            first_field: true,
+        }
+    }
+
+    pub fn begin_row(&mut self) {
+        if !self.first_row {
+            self.out.push(b',');
+        }
+        self.first_row = false;
+        self.first_field = true;
+        self.out.push(b'[');
+    }
+
+    /// Write one field by appending to the buffer directly. If the closure
+    /// writes nothing, `""` is emitted (legacy empty-field semantics).
+    pub fn field_with(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        if !self.first_field {
+            self.out.push(b',');
+        }
+        self.first_field = false;
+        let start = self.out.len();
+        write(self.out);
+        if self.out.len() == start {
+            self.out.extend_from_slice(b"\"\"");
+        }
+    }
+
+    /// Write one already-materialized field (compatibility convenience).
+    pub fn field(&mut self, bytes: &[u8]) {
+        self.field_with(|out| out.extend_from_slice(bytes));
+    }
+
+    pub fn end_row(&mut self) {
+        self.out.push(b']');
     }
 
     pub fn row(&mut self, fields: &[Vec<u8>]) {
-        if !self.first {
-            self.out.push(b',');
+        self.begin_row();
+        for field in fields {
+            self.field(field);
         }
-        self.first = false;
-        self.out.push(b'[');
-        for (i, field) in fields.iter().enumerate() {
-            if i > 0 {
-                self.out.push(b',');
-            }
-            if field.is_empty() {
-                self.out.extend_from_slice(b"\"\"");
-            } else {
-                self.out.extend_from_slice(field);
-            }
-        }
-        self.out.push(b']');
+        self.end_row();
     }
 }
 
@@ -949,5 +1301,60 @@ mod tests {
         }
         out.extend_from_slice(b"]]");
         assert_eq!(out, b"[1,[[1,\"x\"],[\"\"]]]");
+    }
+
+    #[test]
+    fn custom_numeric_cells_go_through_output_transforms() {
+        // Typed numerics are formatted into the scratch buffer, then run
+        // through the same output transforms as text cells.
+        let mut o = opt();
+        o.bool_convert = true;
+        o.stringify = true;
+        assert_eq!(
+            format_custom_cell(ColumnType::MYSQL_TYPE_LONGLONG, &Value::Int(1), &o, b"", 0),
+            Ok(b"\"true\"".to_vec())
+        );
+        assert_eq!(
+            format_custom_cell(
+                ColumnType::MYSQL_TYPE_DOUBLE,
+                &Value::Double(1.5),
+                &o,
+                b"",
+                0
+            ),
+            Ok(b"\"false\"".to_vec()) // "1.5" != "1" -> bool false, then quoted
+        );
+        assert_eq!(
+            format_custom_cell(
+                ColumnType::MYSQL_TYPE_LONGLONG,
+                &Value::UInt(42),
+                &opt(),
+                b"",
+                0
+            ),
+            Ok(b"42".to_vec())
+        );
+        // Date/time arrays bypass transforms even with stringify set.
+        assert_eq!(
+            format_custom_cell(
+                ColumnType::MYSQL_TYPE_DATE,
+                &Value::Date(2024, 2, 29, 0, 0, 0, 0),
+                &o,
+                b"",
+                0
+            ),
+            Ok(b"[2024,2,29]".to_vec())
+        );
+        // Incremental writer: a field_with that writes nothing renders "".
+        let mut out = b"[1,[".to_vec();
+        {
+            let mut w = RowWriter::new(&mut out);
+            w.begin_row();
+            w.field_with(|_| {});
+            w.field(b"x");
+            w.end_row();
+        }
+        out.extend_from_slice(b"]]");
+        assert_eq!(out, b"[1,[[\"\",x]]]");
     }
 }

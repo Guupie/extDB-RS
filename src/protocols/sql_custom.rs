@@ -19,10 +19,11 @@ use crate::beguid::parse_leading_i64;
 use crate::config::IniFile;
 use crate::db::{self, DbError, DbErrorKind};
 use crate::format::{
-    format_custom_cell, transform_input, InputValue, RowWriter, SqlOption, TransformError,
+    append_custom_cell, transform_input, InputValue, RowWriter, SqlOption, TransformError,
 };
 use crate::pool::{Checkout, DatabasePool};
 use crate::sqfparser;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -84,7 +85,12 @@ fn parse_sub_token(
     }
 }
 
-fn parse_input_options(s: &str) -> Result<Vec<SqlOption>, String> {
+/// Shared INPUT/OUTPUT option parser. The name tables are identical
+/// (OUTPUT additionally *accepts* `time`/`mysql_escape` and ignores them at
+/// runtime — deliberate fix vs the original failing init). Difference:
+/// INPUT entries are kept only when `value_number > 0` (the number selects
+/// the token); OUTPUT entries are positional and always kept.
+fn parse_options(s: &str, positional: bool) -> Result<Vec<SqlOption>, String> {
     let names: &[(&str, OptSetter)] = &[
         ("beguid", |o| o.beguid_convert = true),
         ("bool", |o| o.bool_convert = true),
@@ -110,43 +116,9 @@ fn parse_input_options(s: &str) -> Result<Vec<SqlOption>, String> {
         for sub in token.split('-') {
             parse_sub_token(sub.trim(), &mut opt, names)?;
         }
-        if opt.value_number > 0 {
+        if positional || opt.value_number > 0 {
             out.push(opt);
         }
-    }
-    Ok(out)
-}
-
-fn parse_output_options(s: &str) -> Result<Vec<SqlOption>, String> {
-    // Original OUTPUT list had no time/mysql_escape; deliberate fix:
-    // recognise them (warn + ignore at runtime) instead of failing init.
-    let names: &[(&str, OptSetter)] = &[
-        ("beguid", |o| o.beguid_convert = true),
-        ("bool", |o| o.bool_convert = true),
-        ("null", |o| o.null_convert = true),
-        ("time", |o| o.time_convert = true),
-        ("string", |o| o.stringify = true),
-        ("string2", |o| o.stringify2 = true),
-        ("add_escape_quotes", |o| o.string_add_escape_quotes = true),
-        ("remove_escape_quotes", |o| {
-            o.string_remove_escape_quotes = true
-        }),
-        ("remove_quotes", |o| o.string_remove_quotes = true),
-        ("strip", |o| o.strip = true),
-        ("mysql_escape", |o| o.mysql_escape = true),
-    ];
-    let mut out = Vec::new();
-    if s.trim().is_empty() {
-        return Ok(out);
-    }
-    for token in s.split(',') {
-        let token = token.trim();
-        let mut opt = SqlOption::default();
-        for sub in token.split('-') {
-            parse_sub_token(sub.trim(), &mut opt, names)?;
-        }
-        // Positional: pushed unconditionally; value_number ignored.
-        out.push(opt);
     }
     Ok(out)
 }
@@ -241,7 +213,7 @@ pub fn load_config(ini: &IniFile) -> Option<LoadedCustom> {
                 .unwrap_or_default();
             let output_str = ini.get(section, "OUTPUT").unwrap_or("").to_string();
 
-            let input_options = match parse_input_options(&inputs_str) {
+            let input_options = match parse_options(&inputs_str, false) {
                 Ok(v) => v,
                 Err(_) => {
                     status = false;
@@ -253,7 +225,7 @@ pub fn load_config(ini: &IniFile) -> Option<LoadedCustom> {
                     call.highest_input_value = o.value_number;
                 }
             }
-            let output_options = match parse_output_options(&output_str) {
+            let output_options = match parse_options(&output_str, true) {
                 Ok(v) => v,
                 Err(_) => {
                     status = false;
@@ -374,71 +346,137 @@ enum AttemptError {
 fn substitute_single_pass(sql: &str, transformed: &[Vec<u8>]) -> String {
     // Replaces $CUSTOM_<n>$ for n in 1..=transformed.len() in one pass;
     // unknown indices are left literal (server will reject, as before).
+    // Bulk-copies the spans between `$` occurrences and builds the result
+    // in a single allocation (exact capacity; `from_utf8` avoids the
+    // second copy of the previous lossy conversion on the valid path).
     let bytes = sql.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 64);
+    let capacity = bytes.len() + transformed.iter().map(|v| v.len()).sum::<usize>();
+    let mut out: Vec<u8> = Vec::with_capacity(capacity);
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"$CUSTOM_") {
-            let mut j = i + "$CUSTOM_".len();
-            let digits_start = j;
+        let Some(rel) = bytes[i..].iter().position(|b| *b == b'$') else {
+            out.extend_from_slice(&bytes[i..]);
+            break;
+        };
+        let dollar = i + rel;
+        out.extend_from_slice(&bytes[i..dollar]);
+
+        let mut replaced = false;
+        if bytes[dollar..].starts_with(b"$CUSTOM_") {
+            let digits_start = dollar + "$CUSTOM_".len();
+            let mut j = digits_start;
+            let mut n: usize = 0;
+            let mut overflow = false;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
+                match n
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add((bytes[j] - b'0') as usize))
+                {
+                    Some(v) => n = v,
+                    None => overflow = true,
+                }
                 j += 1;
             }
-            if j > digits_start && j < bytes.len() && bytes[j] == b'$' {
-                if let Ok(n) = std::str::from_utf8(&bytes[digits_start..j])
-                    .unwrap_or("0")
-                    .parse::<usize>()
-                {
-                    if n >= 1 && n <= transformed.len() {
-                        out.extend_from_slice(&transformed[n - 1]);
-                        i = j + 1;
-                        continue;
-                    }
-                }
+            if !overflow
+                && j > digits_start
+                && j < bytes.len()
+                && bytes[j] == b'$'
+                && n >= 1
+                && n <= transformed.len()
+            {
+                out.extend_from_slice(&transformed[n - 1]);
+                i = j + 1;
+                replaced = true;
             }
         }
-        out.push(bytes[i]);
-        i += 1;
+        if !replaced {
+            out.push(b'$');
+            i = dollar + 1;
+        }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    // Same lossy semantics as before on the (rare) invalid-UTF-8 path.
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Resolve the token selected by an input option. The loader guarantees
+/// `1 <= value_number <= highest_input_value` and the caller validates the
+/// token count against that maximum, so this cannot miss for loaded calls;
+/// the checked lookup keeps manually-constructed `Call`s panic-free too
+/// (same wire error the boundary catch would have produced).
+fn token_for<'t>(tokens: &'t [Cow<'_, [u8]>], opt: &SqlOption) -> Result<&'t [u8], AttemptError> {
+    tokens
+        .get(opt.value_number as usize)
+        .map(|t| t.as_ref())
+        .ok_or_else(|| {
+            AttemptError::Retryable(DbError::ext("SQL Invalid Number of Inputs".to_string()))
+        })
+}
+
+/// Shared input-transform error mapping for both execution modes. The
+/// prepared path discards the connection on ext errors (original reset the
+/// session); the text path does not — preserved via `prepared`.
+fn transform_token(
+    token: &[u8],
+    opt: &SqlOption,
+    call: &Call,
+    prepared: bool,
+) -> Result<InputValue, AttemptError> {
+    match transform_input(
+        token,
+        opt,
+        &call.strip_chars,
+        call.strip_chars_mode,
+        prepared,
+    ) {
+        Ok(v) => Ok(v),
+        Err(TransformError::StripFound) => {
+            Err(AttemptError::Fatal(b"[0,\"Error Strip Char Found\"]"))
+        }
+        Err(TransformError::Ext(msg)) => Err(AttemptError::Retryable(DbError {
+            kind: DbErrorKind::Ext,
+            message: msg,
+            discard: prepared,
+        })),
+    }
 }
 
 impl SqlCustomProtocol {
     fn run_text_attempt(
         &self,
         call: &Call,
-        tokens: &[Vec<u8>],
+        tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
     ) -> Result<Vec<u8>, AttemptError> {
         let mut out: Vec<u8> = b"[1,[".to_vec();
         let mut insert_id: u64 = 0;
+        let mut scratch: Vec<u8> = Vec::new();
         {
             let mut writer = RowWriter::new(&mut out);
             for stmt in &call.sql {
                 // Transform each input option (list order = placeholder order).
                 let mut transformed: Vec<Vec<u8>> = Vec::with_capacity(stmt.input_options.len());
                 for opt in &stmt.input_options {
-                    let token = &tokens[opt.value_number as usize];
-                    match transform_input(
-                        token,
-                        opt,
-                        &call.strip_chars,
-                        call.strip_chars_mode,
-                        false,
-                    ) {
-                        Ok(InputValue::Text(b)) => transformed.push(b),
-                        Ok(_) => unreachable!("text mode never yields non-Text"),
-                        Err(TransformError::StripFound) => {
-                            return Err(AttemptError::Fatal(b"[0,\"Error Strip Char Found\"]"))
-                        }
-                        Err(TransformError::Ext(msg)) => {
-                            return Err(AttemptError::Retryable(DbError::ext(msg)))
+                    let token = token_for(tokens, opt)?;
+                    match transform_token(token, opt, call, false)? {
+                        InputValue::Text(b) => transformed.push(b),
+                        // Text mode never yields non-Text by construction.
+                        _ => {
+                            return Err(AttemptError::Fatal(
+                                b"[0,\"Error extDB3Exception Exception\"]",
+                            ))
                         }
                     }
                 }
                 let sql = substitute_single_pass(&stmt.sql, &transformed);
-                let result = db::text_query(checkout.conn(), &sql, |cols, vals| {
-                    format_row(&mut writer, cols, vals, &stmt.output_options, call)
+                let result = db::text_query(checkout.conn(), &sql, |cols, row| {
+                    format_row(
+                        &mut writer,
+                        cols,
+                        row,
+                        &stmt.output_options,
+                        call,
+                        &mut scratch,
+                    )
                 });
                 match result {
                     Ok(id) => insert_id = id,
@@ -457,45 +495,35 @@ impl SqlCustomProtocol {
     fn run_prepared_attempt(
         &self,
         call: &Call,
-        tokens: &[Vec<u8>],
+        tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
     ) -> Result<Vec<u8>, AttemptError> {
         let mut out: Vec<u8> = b"[1,[".to_vec();
         let mut insert_id: u64 = 0;
+        let mut scratch: Vec<u8> = Vec::new();
         {
             let mut writer = RowWriter::new(&mut out);
             for stmt in &call.sql {
                 let mut params: Vec<mysql::Value> = Vec::with_capacity(stmt.input_options.len());
                 for opt in &stmt.input_options {
-                    let token = &tokens[opt.value_number as usize];
-                    match transform_input(
-                        token,
-                        opt,
-                        &call.strip_chars,
-                        call.strip_chars_mode,
-                        true,
-                    ) {
-                        Ok(InputValue::Text(b)) => params.push(mysql::Value::Bytes(b)),
-                        Ok(InputValue::Null) => params.push(mysql::Value::NULL),
-                        Ok(InputValue::DateTime(y, mo, d, h, mi, se)) => {
+                    let token = token_for(tokens, opt)?;
+                    match transform_token(token, opt, call, true)? {
+                        InputValue::Text(b) => params.push(mysql::Value::Bytes(b)),
+                        InputValue::Null => params.push(mysql::Value::NULL),
+                        InputValue::DateTime(y, mo, d, h, mi, se) => {
                             params.push(mysql::Value::Date(y, mo, d, h, mi, se, 0))
-                        }
-                        Err(TransformError::StripFound) => {
-                            return Err(AttemptError::Fatal(b"[0,\"Error Strip Char Found\"]"))
-                        }
-                        Err(TransformError::Ext(msg)) => {
-                            // Original reset the session on extDB3Exception in
-                            // the prepared path; discard mirrors that.
-                            return Err(AttemptError::Retryable(DbError {
-                                kind: DbErrorKind::Ext,
-                                message: msg,
-                                discard: true,
-                            }));
                         }
                     }
                 }
-                let result = db::prep_execute(checkout.conn(), &stmt.sql, params, |cols, vals| {
-                    format_row(&mut writer, cols, vals, &stmt.output_options, call)
+                let result = db::prep_execute(checkout.conn(), &stmt.sql, params, |cols, row| {
+                    format_row(
+                        &mut writer,
+                        cols,
+                        row,
+                        &stmt.output_options,
+                        call,
+                        &mut scratch,
+                    )
                 });
                 match result {
                     Ok(id) => insert_id = id,
@@ -515,22 +543,36 @@ impl SqlCustomProtocol {
 fn format_row(
     writer: &mut RowWriter<'_>,
     cols: &[crate::db::ColumnType],
-    vals: &[mysql::Value],
+    row: &mysql::Row,
     output_options: &[SqlOption],
     call: &Call,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), DbError> {
-    let mut fields: Vec<Vec<u8>> = Vec::with_capacity(vals.len());
-    for (i, (v, c)) in vals.iter().zip(cols.iter()).enumerate() {
+    writer.begin_row();
+    for (i, &col) in cols.iter().enumerate().take(row.len()) {
         let opt = output_options.get(i).copied().unwrap_or_default();
-        match format_custom_cell(*c, v, &opt, &call.strip_chars, call.strip_chars_mode) {
-            Ok(f) => fields.push(f),
-            Err(TransformError::Ext(msg)) => return Err(DbError::ext(msg)),
-            Err(TransformError::StripFound) => {
-                return Err(DbError::ext("Bad Character detected from database query"))
-            }
-        }
+        let value = row.as_ref(i).unwrap_or(&db::NULL_VALUE);
+        let mut cell_result: Result<(), DbError> = Ok(());
+        writer.field_with(|out| {
+            cell_result = append_custom_cell(
+                out,
+                col,
+                value,
+                &opt,
+                &call.strip_chars,
+                call.strip_chars_mode,
+                scratch,
+            )
+            .map_err(|e| match e {
+                TransformError::Ext(msg) => DbError::ext(msg),
+                TransformError::StripFound => {
+                    DbError::ext("Bad Character detected from database query")
+                }
+            });
+        });
+        cell_result?;
     }
-    writer.row(&fields);
+    writer.end_row();
     Ok(())
 }
 
@@ -567,20 +609,35 @@ impl Protocol for SqlCustomProtocol {
             Some(i) => &input[..i],
             None => input,
         };
-        let callname = String::from_utf8_lossy(callname_bytes).into_owned();
-        let call = match self.calls.get(&callname) {
+        // Borrowed lookup on the valid-UTF-8 fast path (call names are
+        // ASCII); the lossy owned key is only built for invalid bytes,
+        // preserving the previous lookup semantics exactly.
+        let lossy_callname;
+        let call = match std::str::from_utf8(callname_bytes) {
+            Ok(name) => self.calls.get(name),
+            Err(_) => {
+                lossy_callname = String::from_utf8_lossy(callname_bytes).into_owned();
+                self.calls.get(&lossy_callname)
+            }
+        };
+        let call = match call {
             Some(c) => c,
             None => return b"[0,\"Error No Custom Call Not Found\"]".to_vec(),
         };
 
-        let tokens: Vec<Vec<u8>> = if call.input_sqf_parser {
-            let mut toks = vec![callname_bytes.to_vec()];
+        // Colon mode borrows token slices from `input` (zero-copy); SQF
+        // parser mode owns its decoded tokens. Transforms copy only when
+        // a conversion actually changes the bytes.
+        let tokens: Vec<Cow<'_, [u8]>> = if call.input_sqf_parser {
+            let mut toks: Vec<Cow<'_, [u8]>> = vec![Cow::Borrowed(callname_bytes)];
             if let Some(i) = found {
-                sqfparser::parse(&input[i + 1..], &mut toks);
+                let mut owned: Vec<Vec<u8>> = Vec::new();
+                sqfparser::parse(&input[i + 1..], &mut owned);
+                toks.extend(owned.into_iter().map(Cow::Owned));
             }
             toks
         } else {
-            input.split(|b| *b == b':').map(|s| s.to_vec()).collect()
+            input.split(|b| *b == b':').map(Cow::Borrowed).collect()
         };
 
         if tokens.is_empty() || (tokens.len() - 1) as i32 != call.highest_input_value {

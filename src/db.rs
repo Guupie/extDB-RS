@@ -15,7 +15,7 @@
 //!   on long-lived pooled connections, replacing the original's manual
 //!   per-session statement map.
 
-use mysql::{Conn, Error, OptsBuilder, Params};
+use mysql::{Conn, Error, OptsBuilder, Params, QueryResult, Row};
 use std::fmt;
 
 /// `ColumnType` is re-exported by the `mysql` crate under `consts`.
@@ -118,22 +118,28 @@ pub fn connect(cfg: &DbConfig, stmt_cache_size: usize) -> Result<Conn, DbError> 
     Conn::new(opts).map_err(|e| DbError::from_mysql(DbErrorKind::Connector, e))
 }
 
-/// Run a text query, streaming every row of every result set (multi-result
-/// merge, as the original's `mysql_next_result` loop) to `on_row`.
-/// Returns the last insert id seen (0 if none).
-pub fn text_query<F>(conn: &mut Conn, sql: &str, mut on_row: F) -> Result<u64, DbError>
+/// Shared result-streaming loop for text and prepared execution: every row
+/// of every result set (multi-result merge, as the original's
+/// `mysql_next_result` loop) is handed to `on_row` as a borrowed `&Row`
+/// plus the result set's columns — no per-row `Vec<Value>` clone. Returns
+/// the last insert id seen (0 if none).
+fn drain_results<'c, 't, 'tc, T, F>(
+    qr: &mut QueryResult<'c, 't, 'tc, T>,
+    kind: DbErrorKind,
+    on_row: &mut F,
+) -> Result<u64, DbError>
 where
-    F: FnMut(&[ColumnType], &[mysql::Value]) -> Result<(), DbError>,
+    T: mysql::prelude::Protocol,
+    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
 {
-    use mysql::prelude::Queryable;
-    let mut qr = conn
-        .query_iter(sql)
-        .map_err(|e| DbError::from_mysql(DbErrorKind::Query, e))?;
     let mut insert_id: u64 = 0;
     while let Some(mut set) = qr.iter() {
         if let Some(id) = set.last_insert_id() {
             insert_id = id;
         }
+        // One small `Vec<ColumnType>` per result set (the `SetColumns`
+        // wrapper does not expose its inner `Arc` for borrowing across
+        // row iteration); rows themselves are passed by reference.
         let cols: Vec<ColumnType> = set
             .columns()
             .as_ref()
@@ -141,12 +147,24 @@ where
             .map(|c| c.column_type())
             .collect();
         for row_res in set.by_ref() {
-            let row = row_res.map_err(|e| DbError::from_mysql(DbErrorKind::Query, e))?;
-            let vals = collect_values(&row);
-            on_row(&cols, &vals)?;
+            let row = row_res.map_err(|e| DbError::from_mysql(kind, e))?;
+            on_row(&cols, &row)?;
         }
     }
     Ok(insert_id)
+}
+
+/// Run a text query, streaming every row to `on_row`.
+/// Returns the last insert id seen (0 if none).
+pub fn text_query<F>(conn: &mut Conn, sql: &str, mut on_row: F) -> Result<u64, DbError>
+where
+    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
+{
+    use mysql::prelude::Queryable;
+    let mut qr = conn
+        .query_iter(sql)
+        .map_err(|e| DbError::from_mysql(DbErrorKind::Query, e))?;
+    drain_results(&mut qr, DbErrorKind::Query, &mut on_row)
 }
 
 /// Prepare (per-connection cache hit after first time) and execute with
@@ -159,7 +177,7 @@ pub fn prep_execute<F>(
     mut on_row: F,
 ) -> Result<u64, DbError>
 where
-    F: FnMut(&[ColumnType], &[mysql::Value]) -> Result<(), DbError>,
+    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
 {
     use mysql::prelude::Queryable;
     let stmt = conn
@@ -179,28 +197,9 @@ where
     let mut qr = conn
         .exec_iter(stmt, Params::Positional(params))
         .map_err(|e| DbError::from_mysql(DbErrorKind::Stmt1, e))?;
-    let mut insert_id: u64 = 0;
-    while let Some(mut set) = qr.iter() {
-        if let Some(id) = set.last_insert_id() {
-            insert_id = id;
-        }
-        let cols: Vec<ColumnType> = set
-            .columns()
-            .as_ref()
-            .iter()
-            .map(|c| c.column_type())
-            .collect();
-        for row_res in set.by_ref() {
-            let row = row_res.map_err(|e| DbError::from_mysql(DbErrorKind::Stmt1, e))?;
-            let vals = collect_values(&row);
-            on_row(&cols, &vals)?;
-        }
-    }
-    Ok(insert_id)
+    drain_results(&mut qr, DbErrorKind::Stmt1, &mut on_row)
 }
 
-fn collect_values(row: &mysql::Row) -> Vec<mysql::Value> {
-    (0..row.len())
-        .map(|i| row.as_ref(i).cloned().unwrap_or(mysql::Value::NULL))
-        .collect()
-}
+/// Shared `NULL` fallback for absent row cells (matches the previous
+/// `collect_values` fallback semantics without cloning the row).
+pub(crate) static NULL_VALUE: mysql::Value = mysql::Value::NULL;

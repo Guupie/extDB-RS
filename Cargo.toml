@@ -35,5 +35,6 @@ lto = "fat"
 codegen-units = 1
 strip = true
 opt-level = 3
-# panic = "unwind" is the default and is required: panics are caught at the
+# Explicit (also the default): required so panics are caught at the
 # FFI/worker boundary and turned into error strings, never propagated.
+panic = "unwind"

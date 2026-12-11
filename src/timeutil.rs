@@ -69,19 +69,24 @@ fn offset_datetime(base: NaiveDateTime, arg: Option<&[u8]>) -> Option<NaiveDateT
         let mut result = base;
         for (i, part) in inner.split(|b| *b == b',').enumerate() {
             let offset = parse_leading_i64(part)?;
-            let shifted = match i {
-                2 => result.checked_add_signed(chrono::Duration::days(offset)),
-                3 => result.checked_add_signed(chrono::Duration::hours(offset)),
-                4 => result.checked_add_signed(chrono::Duration::minutes(offset)),
-                5 => result.checked_add_signed(chrono::Duration::seconds(offset)),
-                _ => Some(result), // 0,1 and beyond: ignored (year/month as original)
+            // `try_*` durations: absurd offsets (e.g. i64-scale inputs)
+            // yield `None` -> the intended error string, instead of the
+            // panicking `Duration::days/hours/…` constructors.
+            let delta = match i {
+                2 => Some(chrono::TimeDelta::try_days(offset)?),
+                3 => Some(chrono::TimeDelta::try_hours(offset)?),
+                4 => Some(chrono::TimeDelta::try_minutes(offset)?),
+                5 => Some(chrono::TimeDelta::try_seconds(offset)?),
+                _ => None, // 0,1 and beyond: ignored (year/month as original)
             };
-            result = shifted?;
+            if let Some(delta) = delta {
+                result = result.checked_add_signed(delta)?;
+            }
         }
         Some(result)
     } else {
         let hours = parse_leading_i64(arg)?;
-        base.checked_add_signed(chrono::Duration::hours(hours))
+        base.checked_add_signed(chrono::TimeDelta::try_hours(hours)?)
     }
 }
 
@@ -149,14 +154,23 @@ pub fn dateadd(token: &[u8], token2: &[u8]) -> Vec<u8> {
         _ => return ERR_INVALID_FORMAT.to_vec(),
     };
     let base = date.and_time(time);
-    let diff = chrono::Duration::days(w[0])
-        + chrono::Duration::hours(w[1])
-        + chrono::Duration::minutes(w[2])
-        + chrono::Duration::seconds(w[3]);
-    match base.checked_add_signed(diff) {
-        Some(dt) => format_dt(dt),
-        None => ERR_INVALID_FORMAT.to_vec(),
+    // Sequential checked adds with `try_*` durations (see offset_datetime):
+    // huge components become the invalid-format error, never a panic, and
+    // valid inputs produce the identical result as summing the durations.
+    let deltas = [
+        chrono::TimeDelta::try_days(w[0]),
+        chrono::TimeDelta::try_hours(w[1]),
+        chrono::TimeDelta::try_minutes(w[2]),
+        chrono::TimeDelta::try_seconds(w[3]),
+    ];
+    let mut dt = base;
+    for delta in deltas {
+        match delta.and_then(|d| dt.checked_add_signed(d)) {
+            Some(next) => dt = next,
+            None => return ERR_INVALID_FORMAT.to_vec(),
+        }
     }
+    format_dt(dt)
 }
 
 #[cfg(test)]
@@ -200,6 +214,10 @@ mod tests {
         assert_eq!(offset_datetime(base, None).unwrap(), base);
         assert!(offset_datetime(base, Some(b"abc")).is_none());
         assert!(offset_datetime(base, Some(b"[0,0,x]")).is_none());
+        // Absurd magnitudes must error, not panic in Duration constructors.
+        assert!(offset_datetime(base, Some(b"999999999999999999")).is_none());
+        assert!(offset_datetime(base, Some(b"[0,0,999999999999999999,0,0,0]")).is_none());
+        assert!(offset_datetime(base, Some(b"[0,0,0,999999999999999999,0,0]")).is_none());
     }
 
     #[test]

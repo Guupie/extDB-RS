@@ -56,7 +56,8 @@ impl RotatingWriter {
         self.size = size;
     }
 
-    fn write_line(&mut self, line: &[u8], flush: bool) {
+    fn write_line(&mut self, parts: &[&[u8]], flush: bool) {
+        let total_len: u64 = parts.iter().map(|p| p.len() as u64).sum();
         if self.file.is_none() {
             // Retry opening lazily (e.g. directory created after startup).
             if let Some(parent) = self.base.parent() {
@@ -66,12 +67,14 @@ impl RotatingWriter {
             self.file = file.map(BufWriter::new);
             self.size = size;
         }
-        if self.size > 0 && self.size + line.len() as u64 > self.max_bytes {
+        if self.size > 0 && self.size + total_len > self.max_bytes {
             self.rotate();
         }
         let Some(w) = self.file.as_mut() else { return };
-        let _ = w.write_all(line);
-        self.size += line.len() as u64;
+        for part in parts {
+            let _ = w.write_all(part);
+        }
+        self.size += total_len;
         if flush {
             let _ = w.flush();
         }
@@ -138,12 +141,13 @@ impl Logger {
     }
 
     pub fn log(&self, msg: &[u8]) {
-        let mut line = timestamp_prefix();
-        line.extend_from_slice(msg);
-        line.push(b'\n');
-        if let Ok(mut w) = self.writer.lock() {
-            w.write_line(&line, self.flush);
-        }
+        // Stack-assembled `[HH:MM:SS.mmm ±zzzz] [Thread N] ` prefix (byte-
+        // identical to the previous `format!` output), written in pieces:
+        // no per-line heap allocation before the locked file write.
+        let mut prefix = [0u8; 64];
+        let plen = timestamp_prefix(&mut prefix);
+        let mut w = crate::lock(&self.writer);
+        w.write_line(&[&prefix[..plen], msg, b"\n"], self.flush);
     }
 
     pub fn info(&self, msg: &str) {
@@ -151,24 +155,104 @@ impl Logger {
     }
 
     pub fn flush_now(&self) {
-        if let Ok(mut w) = self.writer.lock() {
-            w.flush();
-        }
+        crate::lock(&self.writer).flush();
     }
 }
 
-fn timestamp_prefix() -> Vec<u8> {
+thread_local! {
+    /// Numeric `ThreadId` cached per thread (parsed once from its `Debug`
+    /// form); `0` is the uninitialized sentinel (real IDs start at 1).
+    static THREAD_NUM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn thread_num() -> u64 {
+    THREAD_NUM.with(|cell| {
+        let mut n = cell.get();
+        if n == 0 {
+            let dbg = format!("{:?}", std::thread::current().id());
+            n = dbg
+                .bytes()
+                .filter(|b| b.is_ascii_digit())
+                .fold(0u64, |acc, b| {
+                    acc.wrapping_mul(10).wrapping_add((b - b'0') as u64)
+                });
+            if n == 0 {
+                n = 1;
+            }
+            cell.set(n);
+        }
+        n
+    })
+}
+
+fn push_byte(buf: &mut [u8; 64], len: &mut usize, b: u8) {
+    buf[*len] = b;
+    *len += 1;
+}
+
+fn push_bytes(buf: &mut [u8; 64], len: &mut usize, bytes: &[u8]) {
+    buf[*len..*len + bytes.len()].copy_from_slice(bytes);
+    *len += bytes.len();
+}
+
+fn push_num(buf: &mut [u8; 64], len: &mut usize, mut v: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    push_bytes(buf, len, &tmp[i..]);
+}
+
+fn push_padded(buf: &mut [u8; 64], len: &mut usize, v: u64, width: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    let mut v = v;
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let digits = tmp.len() - i;
+    for _ in digits..width {
+        push_byte(buf, len, b'0');
+    }
+    push_bytes(buf, len, &tmp[i..]);
+}
+
+/// Build `[HH:MM:SS.mmm ±zzzz] [Thread N] ` into `buf` (max 51 bytes for
+/// any `u64` thread id), returning its length. Byte-identical to the
+/// previous `now.format("%H:%M:%S%.3f %z")` + thread-debug rendering.
+fn timestamp_prefix(buf: &mut [u8; 64]) -> usize {
+    use chrono::Timelike;
     let now = chrono::Local::now();
-    let thread_dbg = format!("{:?}", std::thread::current().id());
-    let thread_num = thread_dbg
-        .trim_start_matches("ThreadId(")
-        .trim_end_matches(')');
-    format!(
-        "[{}] [Thread {}] ",
-        now.format("%H:%M:%S%.3f %z"),
-        thread_num
-    )
-    .into_bytes()
+    let offset_secs = now.offset().local_minus_utc();
+    let mut len = 0usize;
+    push_byte(buf, &mut len, b'[');
+    push_padded(buf, &mut len, now.hour() as u64, 2);
+    push_byte(buf, &mut len, b':');
+    push_padded(buf, &mut len, now.minute() as u64, 2);
+    push_byte(buf, &mut len, b':');
+    push_padded(buf, &mut len, now.second() as u64, 2);
+    push_byte(buf, &mut len, b'.');
+    push_padded(buf, &mut len, now.timestamp_subsec_millis() as u64, 3);
+    push_byte(buf, &mut len, b' ');
+    push_byte(buf, &mut len, if offset_secs < 0 { b'-' } else { b'+' });
+    let abs = offset_secs.unsigned_abs();
+    push_padded(buf, &mut len, (abs / 3600) as u64, 2);
+    push_padded(buf, &mut len, ((abs % 3600) / 60) as u64, 2);
+    push_bytes(buf, &mut len, b"] [Thread ");
+    push_num(buf, &mut len, thread_num());
+    push_bytes(buf, &mut len, b"] ");
+    len
 }
 
 #[cfg(test)]
