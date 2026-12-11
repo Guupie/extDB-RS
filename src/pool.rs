@@ -176,10 +176,10 @@ impl DatabasePool {
                         return Err(e);
                     }
                 },
-                Action::CreateOverflow => match self.connect_new() {
-                    Ok(conn) => return Ok(self.wrap(conn, true)),
-                    Err(e) => return Err(e),
-                },
+                Action::CreateOverflow => {
+                    let conn = self.connect_new()?;
+                    return Ok(self.wrap(conn, true));
+                }
             }
         }
     }
