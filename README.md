@@ -68,6 +68,15 @@ No new keys are required; the shipped template works as-is.
   to *worker-count* pooled connections: with `Thread=0` on a 32-core host
   and several `[Database]` sections, total connections can approach
   `64 × sections` — check your server's `max_connections`.
+- `Main.Thread Affinity` — pin worker (and reaper) threads round-robin
+  to logical CPUs so they don't migrate ("flap") between cores and lose
+  cache warmth; with the default 2 × cores workers that's two workers
+  per CPU. Default `true`; `false` leaves placement to the OS
+  scheduler. Windows uses processor-group affinity (correct beyond 64
+  logical processors), Linux uses `sched_setaffinity` over the CPUs the
+  process is allowed on; other platforms just log "unpinned" and carry
+  on. The synchronous path running on the Arma calling thread is never
+  pinned — that thread belongs to the host process.
 - `Main.Allow Reset` — enables `9:RESET`.
 - `Main.Randomize Config File` — renames the ini to
   `extdb3-conf-<8 random chars>.ini` after loading (direct-next-to-library
@@ -139,7 +148,9 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
 - Pure-Rust `mysql` crate (v28) with a small purpose-built pool:
   prepared statements are cached per connection by the crate; rows are
   streamed straight into the output buffer (no row materialisation);
-  default workers = 2 × cores.
+  default workers = 2 × cores, pinned round-robin to logical CPUs
+  (`Main.Thread Affinity`, default on) so worker threads stay put
+  instead of migrating between cores.
 - A manual benchmark milestone (old vs new `.dll`: `1:`/`2:`/`0:`
   throughput/latency at matched worker counts, using `extdb3-test`)
   is tracked in the plan; no absolute target numbers are invented —

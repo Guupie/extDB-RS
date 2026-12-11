@@ -11,6 +11,10 @@
 //! output limit is `outputSize - 1` everywhere; multi-part chunks split
 //! on UTF-8 char boundaries; `UPTIME2` also works unlocked; worker count
 //! defaults to 2×cores (no 8 cap; explicit ini values capped at 256).
+//! Worker (and reaper) threads are pinned round-robin to logical CPUs
+//! (`Main.Thread Affinity`, on by default; see [`crate::affinity`]) so
+//! they do not migrate and lose cache warmth; the calling Arma thread
+//! is never rebound.
 
 use crate::config::{self, IniFile};
 use crate::db::DbConfig;
@@ -40,6 +44,9 @@ pub struct ExtInfo {
     pub logger_flush: bool,
     pub allow_reset: bool,
     pub max_threads: usize,
+    /// Whether worker threads are pinned to logical CPUs (round-robin).
+    /// `false` when disabled in config or unavailable on the platform.
+    pub pin_threads: bool,
 }
 
 #[derive(Debug)]
@@ -84,6 +91,9 @@ pub struct Ext {
     config: IniFile,
     shared: Arc<Shared>,
     workers: Mutex<Workers>,
+    /// Logical CPUs workers/reaper pin to, round-robin. Empty = unpinned
+    /// (disabled in config, or affinity unavailable on this platform).
+    cpus: Vec<usize>,
     reaper: Mutex<Option<std::thread::JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
     lock: Mutex<LockState>,
@@ -169,6 +179,22 @@ impl Ext {
         };
         let max_threads = resolve_threads(&ini, &logger);
         logger.info(&format!("extDB3: Setting up {max_threads} Worker Threads"));
+        let pin_setting = ini.get_bool("Main", "Thread Affinity", true);
+        let cpus = if pin_setting {
+            crate::affinity::available_cpus()
+        } else {
+            Vec::new()
+        };
+        if pin_setting && cpus.is_empty() {
+            logger
+                .info("extDB3: CPU affinity unavailable on this platform; worker threads unpinned");
+        } else if !cpus.is_empty() {
+            logger.info(&format!(
+                "extDB3: Pinning worker threads to {} logical CPU(s) (round-robin)",
+                cpus.len()
+            ));
+        }
+        let pin_threads = !cpus.is_empty();
 
         let shared = Arc::new(Shared {
             protocols: RwLock::new(HashMap::new()),
@@ -188,6 +214,7 @@ impl Ext {
                 logger_flush,
                 allow_reset,
                 max_threads,
+                pin_threads,
             },
             config: ini,
             shared,
@@ -195,6 +222,7 @@ impl Ext {
                 sender: None,
                 handles: Vec::new(),
             }),
+            cpus,
             reaper: Mutex::new(None),
             shutdown: Arc::new(AtomicBool::new(false)),
             lock: Mutex::new(LockState::default()),
@@ -235,9 +263,10 @@ impl Ext {
         for i in 0..self.info.max_threads {
             let rx = rx.clone();
             let shared = self.shared.clone();
+            let cpu = crate::affinity::cpu_for_index(i, &self.cpus);
             let handle = std::thread::Builder::new()
                 .name(format!("extdb3-worker-{i}"))
-                .spawn(move || worker_loop(rx, shared))
+                .spawn(move || worker_loop(rx, shared, cpu))
                 .expect("worker thread spawn");
             handles.push(handle);
         }
@@ -274,22 +303,27 @@ impl Ext {
     fn start_reaper(&self) {
         let shutdown = self.shutdown.clone();
         let shared = self.shared.clone();
+        // Continue the round-robin after the last worker slot.
+        let cpu = crate::affinity::cpu_for_index(self.info.max_threads, &self.cpus);
         let handle = std::thread::Builder::new()
             .name("extdb3-reaper".to_string())
-            .spawn(move || loop {
-                for _ in 0..60 {
+            .spawn(move || {
+                pin_self(cpu, &shared.logger, "reaper");
+                loop {
+                    for _ in 0..60 {
+                        if shutdown.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
                     if shutdown.load(Ordering::SeqCst) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-                if shutdown.load(Ordering::SeqCst) {
-                    return;
-                }
-                let pools: Vec<Arc<DatabasePool>> =
-                    crate::read(&shared.pools).values().cloned().collect();
-                for pool in pools {
-                    pool.prune_idle(Duration::from_secs(600));
+                    let pools: Vec<Arc<DatabasePool>> =
+                        crate::read(&shared.pools).values().cloned().collect();
+                    for pool in pools {
+                        pool.prune_idle(Duration::from_secs(600));
+                    }
                 }
             })
             .expect("reaper thread spawn");
@@ -879,7 +913,20 @@ enum AddProtoError {
     Failed,
 }
 
-fn worker_loop(rx: Arc<Mutex<Receiver<Job>>>, shared: Arc<Shared>) {
+/// Pin the calling thread to `cpu` when assigned (best-effort; one log
+/// line on refusal, then the thread runs on default placement).
+fn pin_self(cpu: Option<usize>, logger: &Logger, role: &str) {
+    if let Some(cpu) = cpu {
+        if !crate::affinity::pin_current(cpu) {
+            logger.info(&format!(
+                "extDB3: Failed to pin {role} thread to CPU {cpu}; continuing unpinned"
+            ));
+        }
+    }
+}
+
+fn worker_loop(rx: Arc<Mutex<Receiver<Job>>>, shared: Arc<Shared>, cpu: Option<usize>) {
+    pin_self(cpu, &shared.logger, "worker");
     loop {
         // `Receiver` is not `Sync`; the mutex is held only across `recv`
         // (one waiter at a time), never across job execution.
@@ -1321,6 +1368,24 @@ mod tests {
         let ini = IniFile::parse("[Main]\nVersion = 1\nThreads = banana\n").unwrap();
         assert_eq!(resolve_threads(&ini, &logger), auto);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn thread_affinity_config() {
+        // Disabled in config: no pinning, workers start unpinned.
+        let ext = make_ext("affinityoff", "Thread Affinity = false\n");
+        assert!(!ext.info().pin_threads);
+        assert!(ext.cpus.is_empty());
+        ext.stop();
+
+        // Default (enabled): pinned where the platform supports it.
+        let ext = make_ext("affinityon", "");
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(ext.info().pin_threads, "pinning should be on by default");
+        #[cfg(not(any(windows, target_os = "linux")))]
+        assert!(!ext.info().pin_threads, "no affinity API on this platform");
+        assert_eq!(ext.info().pin_threads, !ext.cpus.is_empty());
+        ext.stop();
     }
 
     #[test]
