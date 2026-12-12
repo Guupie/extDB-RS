@@ -151,10 +151,91 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
   default workers = 2 × cores, pinned round-robin to logical CPUs
   (`Main.Thread Affinity`, default on) so worker threads stay put
   instead of migrating between cores.
-- A manual benchmark milestone (old vs new `.dll`: `1:`/`2:`/`0:`
-  throughput/latency at matched worker counts, using `extdb3-test`)
-  is tracked in the plan; no absolute target numbers are invented —
-  acceptance is ≥ old throughput on the same DB/host.
+
+### Measured: extDB3 1.033 (C++) vs extDB-RS 0.1 (Rust), 12 Dec 2026
+
+Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
+against MySQL 8.4.13 on the LAN (<1 ms RTT). Binaries: stock
+`extDB3_x64.dll` reporting version **1.033** (1,575,936 B, plus
+`tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS (2,635,264 B).
+Identical C harness (`scripts/bench/`, loads each DLL by path and drives
+the real SQF wire protocol from one client thread, fresh process per
+run): sync `0:` ×3,000, async `2:` `SELECT 1` ×30,000 and async `2:`
+`SELECT * FROM gangs LIMIT 3` ×10,000 (3 mixed-type rows, ~0.5 KiB
+result), window 512, after warmup; **median of 3 reps**, zero errors in
+every run. RAM is the bench process's sampled peak (identical harness
+baseline included: ~10 MiB working set after init). Reproduce with:
+
+```powershell
+cargo build --release
+./scripts/bench/run-bench.ps1 -Config <your extdb3-conf.ini> -OldDll <old extDB3_x64.dll>
+python scripts/bench/aggregate.py <outdir>
+```
+
+Note on thread counts: the classic extDB3 auto cap is 6, but this 1.033
+rebuild logs "The worker threads limitation was removed" and its auto
+(`Threads = 0`) actually lands on the logical core count (**16**) — so
+6 is benchmarked explicitly below ("old cap"), alongside auto. extDB-RS
+auto is 2 × logical CPUs (**32**). Actual worker counts were verified
+from each run's log.
+
+**Throughput (queries/sec, median of 3)**
+
+| DLL | Workers | SYNC `SELECT 1` | ASYNC `SELECT 1` | ASYNC table rows |
+| --- | --- | --- | --- | --- |
+| old | 1 | 12,326 | 11,439 | 4,521 |
+| old | 6 (classic cap) | 10,880 | 61,818 | 9,584 |
+| old | auto (16 actual) | 10,024 | 128,040 | 9,830 |
+| old | 32 | 9,566 | 130,269 | 10,002 |
+| new | 1 | 8,310 | 9,254 | 6,635 |
+| new | 6 | 8,484 | 20,898 | 23,448 |
+| new | 16 | 8,550 | 21,871 | 24,366 |
+| new | auto (32) | 8,224 | 22,225 | 23,198 |
+
+**RAM (peak of bench process, MiB, median of 3)**
+
+| DLL | Workers | Peak working set | Peak private |
+| --- | --- | --- | --- |
+| old | 1 | 11.3 | 2.3 |
+| old | 6 (classic cap) | 13.4 | 4.4 |
+| old | auto (16 actual) | 17.8 | 8.8 |
+| old | 32 | 24.1 | 15.1 |
+| new | 1 | 10.3 | 5.1 |
+| new | 6 | 30.9 | 25.8 |
+| new | 16 | 72.0 | 66.9 |
+| new | auto (32) | 136.7 | 131.6 |
+
+Reading the results (the matrix was run twice; headline rows agreed
+within ~5%):
+
+- **1 thread, matched:** close on trivial queries — old leads sync by
+  1.5× and async `SELECT 1` by 1.2×; new leads on real table rows by
+  1.5× (6,635 vs 4,521 qps).
+- **Old cap (6) vs new all-threads (auto = 32):** old still wins
+  overhead-only queries, 61,818 vs 22,225 qps on `SELECT 1` (2.8×);
+  new wins row-returning queries, 23,198 vs 9,584 qps on the table
+  workload (2.4×).
+- **Scaling shape differs by workload.** Old scales `SELECT 1` up to
+  ~130k qps at 16 workers, then plateaus; extDB-RS plateaus at
+  ~21–22k qps already at 6 workers. For table rows it inverts: old
+  plateaus at ~10k qps from 6 workers up, extDB-RS reaches ~23–24k qps
+  at 6 workers. The old DLL reached 130k qps through this same harness
+  and DB, so the ~22k `SELECT 1` plateau is in the new async path, not
+  a harness or DB ceiling. Real Arma queries (small rows, formatting
+  work) land between the two workloads.
+- **Sync (`0:`) is thread-count independent** in both (overflow
+  connection on the calling thread): ~10–12k qps old vs ~8.2–8.5k new,
+  i.e. ≈95 vs ≈120 µs/query including LAN round-trip. A WAN database
+  compresses that percentage gap.
+- **RAM grows linearly with workers** in both (each pool retains one
+  connection per worker): ≈0.4 MiB private per worker for old vs
+  ≈4.1 MiB per worker for new. At the auto defaults that's 8.8 MiB
+  private (old, 16 workers) vs 131.6 MiB (new, 32 workers). Until the
+  per-connection footprint comes down, prefer an explicit moderate
+  `Thread` (6–16) with extDB-RS — 32 workers bought no throughput over
+  6–16 here — and remember each `[Database]` section multiplies pooled
+  connections (see the `max_connections` warning under
+  Configuration).
 
 ## Build from source
 
