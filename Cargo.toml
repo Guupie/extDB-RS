@@ -4,7 +4,7 @@ version = "0.4.1"
 edition = "2021"
 description = "extDB-RS: pure-Rust drop-in rebuild of extDB3 (Arma extension)"
 license = "GPL-3.0-or-later"
-homepage = "https://github.com/Kilo-Org/extDB-RS"
+homepage = "https://github.com/tall1on/extDB-RS"
 
 [lib]
 name = "extdb3"
