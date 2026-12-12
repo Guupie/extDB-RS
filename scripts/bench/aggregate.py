@@ -28,7 +28,7 @@ def read_text(path):
 
 def parse_run(text):
     out = {}
-    for key in ("SYNC", "ASYNC", "TABLE"):
+    for key in ("SYNC", "SYNCTABLE", "ASYNC", "TABLE"):
         m = re.search(rf"^{key} .*?qps=(\d+).*?errors=(\d+)", text, re.M)
         if m:
             out[key] = (int(m.group(1)), int(m.group(2)))
@@ -76,14 +76,14 @@ def main():
 
     mib = 1024 * 1024
     print("| Config | Cfg threads | Actual workers (log) | Version | "
-          "SYNC qps | ASYNC `SELECT 1` qps | ASYNC table qps | "
+          "SYNC qps | SYNC table qps | ASYNC `SELECT 1` qps | ASYNC table qps | "
           "Peak WS MiB | Peak private MiB |")
-    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for label in ORDER:
         if label not in runs:
             continue
         items = runs[label]
-        errs = sum(d.get(k, (0, 0))[1] for _, d in items for k in ("SYNC", "ASYNC", "TABLE"))
+        errs = sum(d.get(k, (0, 0))[1] for _, d in items for k in ("SYNC", "SYNCTABLE", "ASYNC", "TABLE"))
         threads = []
         for f, _ in items:
             run_dir = root / "runs" / f.stem
@@ -92,6 +92,7 @@ def main():
         ver = items[0][1].get("version", "?")
         print(f"| {label} | {label.split('-', 1)[1]} | {actual} | {ver} | "
               f"{med(label, lambda d: d.get('SYNC', (0,0))[0]):,.0f} | "
+              f"{med(label, lambda d: d.get('SYNCTABLE', (0,0))[0]):,.0f} | "
               f"{med(label, lambda d: d.get('ASYNC', (0,0))[0]):,.0f} | "
               f"{med(label, lambda d: d.get('TABLE', (0,0))[0]):,.0f} | "
               f"{med(label, lambda d: d.get('ws', 0)) / mib:.1f} | "
@@ -102,7 +103,7 @@ def main():
         d = parse_run(read_text(f))
         def g(k):
             return d.get(k, (0, 0))[0]
-        print(f"{f.stem}: sync={g('SYNC')} async={g('ASYNC')} table={g('TABLE')} "
+        print(f"{f.stem}: sync={g('SYNC')} synctable={g('SYNCTABLE')} async={g('ASYNC')} table={g('TABLE')} "
               f"peak_ws={d.get('ws', 0)/mib:.1f}MiB peak_priv={d.get('priv', 0)/mib:.1f}MiB")
 
 

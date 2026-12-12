@@ -8,9 +8,10 @@
     DLL by path and measure, against a real MySQL/MariaDB via the SQF wire
     protocol (protocol BENCH, database section benchdb):
 
-      SYNC  : sequential 0:BENCH:SELECT 1
-      ASYNC : windowed  2:BENCH:SELECT 1 (polled with 4:<id>)
-      TABLE : windowed  2:BENCH:<TableQuery> (polled with 4:<id>)
+      SYNC      : sequential 0:BENCH:SELECT 1
+      SYNCTABLE : sequential 0:BENCH:<TableQuery> (calling thread)
+      ASYNC     : windowed  2:BENCH:SELECT 1 (polled with 4:<id>)
+      TABLE     : windowed  2:BENCH:<TableQuery> (polled with 4:<id>)
 
     DB connection settings are borrowed from an existing extdb3-conf.ini
     (-Config, e.g. your @extDB3 / @dg_server folder). The password is read
@@ -43,6 +44,7 @@ param(
     [string]$OutDir = "",
     [int]$Reps = 5,
     [int]$SyncN = 3000,
+    [int]$SyncTableN = 10000,
     [int]$AsyncN = 30000,
     [int]$TableN = 10000,
     [int]$Window = 512,
@@ -139,7 +141,7 @@ foreach ($rep in 1..$Reps) {
         Write-BenchIni (Join-Path $dir "extdb3-conf.ini") $cfg.Threads $aff
         $log = Join-Path $OutDir "$label.txt"
         Write-Output "=== $label (threads=$($cfg.Threads) affinity=$aff) ==="
-        & $benchExe (Join-Path $dir "extDB3_x64.dll") $SyncN $AsyncN $TableN $Window $TableQuery |
+        & $benchExe (Join-Path $dir "extDB3_x64.dll") $SyncN $AsyncN $TableN $Window $TableQuery $SyncTableN |
             Tee-Object -FilePath $log
         if ($LASTEXITCODE -ne 0) { throw "bench failed for $label (see $log)" }
     }

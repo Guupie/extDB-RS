@@ -6,6 +6,7 @@
  * then measures, from a single client thread (like SQF polling):
  *
  *   sync : N x  0:BENCH:SELECT 1
+ *   synct: N x  0:BENCH:<table query argv>    (sequential, calling thread)
  *   async: N x  2:BENCH:SELECT 1              (windowed, polled via 4:<id>)
  *   tbl  : N x  2:BENCH:<table query argv>    (windowed, polled via 4:<id>)
  *
@@ -14,7 +15,7 @@
  * machine-readable KEY=VALUE lines on stdout plus a JSON-ish RESULT line.
  *
  * Build (MSVC): cl /O2 bench.c /Fe:bench.exe psapi.lib
- * Usage: bench.exe <dll-path> <syncN> <asyncN> <tableN> <window> [tableQuery]
+ * Usage: bench.exe <dll-path> <syncN> <asyncN> <tableN> <window> [tableQuery [syncTableN]]
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -160,13 +161,14 @@ static double run_async(const char *query, int n, int window,
 
 int main(int argc, char **argv) {
     if (argc < 6) {
-        fprintf(stderr, "usage: bench.exe <dll> <syncN> <asyncN> <tableN> <window> [tableQuery]\n");
+        fprintf(stderr, "usage: bench.exe <dll> <syncN> <asyncN> <tableN> <window> [tableQuery [syncTableN]]\n");
         return 2;
     }
     const char *dll = argv[1];
     int sync_n = atoi(argv[2]), async_n = atoi(argv[3]);
     int table_n = atoi(argv[4]), window = atoi(argv[5]);
     const char *table_query = argc > 6 ? argv[6] : "SELECT * FROM gangs LIMIT 3";
+    int sync_table_n = argc > 7 ? atoi(argv[7]) : 0;
 
     /* Dependencies of the target DLL (e.g. tbbmalloc_x64.dll for old
      * extDB3) sit next to it; plain LoadLibrary would not look there. */
@@ -203,6 +205,17 @@ int main(int argc, char **argv) {
     }
     double sync_ms = now_ms() - t0;
 
+    /* sync table rows: same table query, sequential on the calling
+     * thread via the overflow connection (worker-count independent) */
+    char sync_submit[1024];
+    snprintf(sync_submit, sizeof(sync_submit), "0:BENCH:%s", table_query);
+    double st0 = now_ms();
+    long sterr = 0;
+    for (int i = 0; i < sync_table_n; i++) {
+        if (strncmp(call_ext(sync_submit), "[1,[", 4) != 0) sterr++;
+    }
+    double sync_table_ms = now_ms() - st0;
+
     long aerr = 0;
     double async_ms = run_async("SELECT 1", async_n, window, "[1,[[1]]]", NULL, &aerr);
 
@@ -216,6 +229,9 @@ int main(int argc, char **argv) {
 
     printf("SYNC n=%d ms=%.1f qps=%.0f errors=%ld\n", sync_n, sync_ms,
            sync_n * 1000.0 / sync_ms, serr);
+    if (sync_table_n > 0)
+        printf("SYNCTABLE n=%d ms=%.1f qps=%.0f errors=%ld query=%s\n", sync_table_n, sync_table_ms,
+               sync_table_n * 1000.0 / sync_table_ms, sterr, table_query);
     printf("ASYNC n=%d ms=%.1f qps=%.0f errors=%ld window=%d\n", async_n, async_ms,
            async_n * 1000.0 / async_ms, aerr, window);
     if (table_n > 0)

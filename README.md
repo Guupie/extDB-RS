@@ -77,7 +77,7 @@ No new keys are required; the shipped template works as-is.
   cache warmth; with the default workers that's one worker per logical
   CPU. **Default `false`** (placement left to the OS scheduler):
   interleaved A/B measurement on the bench host showed pinning cost
-  throughput at the 16-worker auto (−24% async `SELECT 1`, −11% table
+  throughput at the 16-worker auto (−28% async `SELECT 1`, −13% table
   rows; see Performance notes) — a woken worker must wait for its
   pinned CPU instead of
   running wherever the scheduler finds a free one. Set `true` to pin
@@ -187,9 +187,10 @@ against MySQL 8.4.13 on the LAN (<1 ms RTT). Binaries: stock
 `tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS (2,608,640 B).
 Identical C harness (`scripts/bench/`, loads each DLL by path and drives
 the real SQF wire protocol from one client thread, fresh process per
-run): sync `0:` ×3,000, async `2:` `SELECT 1` ×30,000 and async `2:`
-`SELECT * FROM gangs LIMIT 3` ×10,000 (3 mixed-type rows, ~0.5 KiB
-result), window 512, after warmup. **Median of 10 interleaved reps**
+run): sync `0:` `SELECT 1` ×3,000, sync `0:` table query ×10,000
+(sequential, calling thread), async `2:` `SELECT 1` ×30,000 and async
+`2:` table query ×10,000 (`SELECT * FROM gangs LIMIT 3`, 3 mixed-type
+rows, ~0.5 KiB result, windowed), after warmup. **Median of 10 interleaved reps**
 (two sessions × 5 reps, config order reversed on even reps), zero
 errors in all 30 runs. RAM is the bench process's sampled peak.
 Reproduce with:
@@ -205,22 +206,25 @@ Both DLLs ran with `Thread(s) = 0` (auto = 1 worker per logical CPU,
 "Setting up N Worker Threads"); the new DLL was additionally run with
 `Thread Affinity` explicitly on vs off. No explicit worker counts.
 
-| DLL | Workers | SYNC `SELECT 1` | ASYNC `SELECT 1` | ASYNC table rows | Peak private |
-| --- | --- | --- | --- | --- | --- |
-| old | auto (16) | 9,878 | 131,770 | 9,943 | 8.6 MiB |
-| new, affinity off | auto (16) | 11,679 | 117,382 | 92,778 | 3.4 MiB |
-| new, affinity on | auto (16) | 12,098 | 89,058 | 82,490 | 3.5 MiB |
+| DLL | Workers | SYNC `SELECT 1` | SYNC table rows | ASYNC `SELECT 1` | ASYNC table rows | Peak private |
+| --- | --- | --- | --- | --- | --- | --- |
+| old | auto (16) | 9,996 | 4,394 | 131,752 | 9,639 | 8.7 MiB |
+| new, affinity off | auto (16) | 11,486 | 7,796 | 119,083 | 88,937 | 3.7 MiB |
+| new, affinity on | auto (16) | 11,618 | 7,618 | 85,828 | 77,168 | 3.4 MiB |
 
-At matched 16 workers: sync +18% vs old, async `SELECT 1` within ~11%
-of old, table rows 9.3× old, peak private 3.4 vs 8.6 MiB.
+At matched 16 workers: sync `SELECT 1` +15% vs old, sync table rows
+1.8× old (7,796 vs 4,394 qps — the sync path's formatting/overflow
+connection, worker-count independent), async `SELECT 1` within ~10%
+of old, async table rows 9.2× old, peak private 3.7 vs 8.7 MiB.
 
 **Pinning does not help at 16 workers**, so `Thread Affinity` stays
 off by default (opt-in via `Thread Affinity = true`): pinned vs
-unpinned is −24% on async `SELECT 1` and −11% on table rows (median
-of 10). Per-rep, pinned was slower on `SELECT 1` in 10/10 reps with
-non-overlapping ranges (pinned max 99,738 qps < unpinned min 114,887
-qps) and on table rows in 9/10 reps. Sync is unaffected either way
-(+3.6% median, noise — the calling thread is never pinned).
+unpinned is −28% on async `SELECT 1` and −13% on async table rows
+(median of 10). Per-rep, pinned was slower on async `SELECT 1` in
+10/10 reps with non-overlapping ranges (pinned max 98,092 qps <
+unpinned min 112,986 qps) and on async table rows in 8/10 reps. The
+sync workloads are unaffected either way (+1% / −2% median, noise —
+the calling thread is never pinned).
 
 The throughput above includes two fixes in this repo: (1) a vendored
 patch to `mysql_common` (`vendor/mysql_common`, applied via
