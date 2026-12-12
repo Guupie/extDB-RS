@@ -56,12 +56,13 @@ impl<T> MySyncFramed<T> {
         MySyncFramed {
             eof: false,
             // extDB-RS patch: upstream preallocates
-            // `2 x DEFAULT_MAX_ALLOWED_PACKET` (4 MiB each) of buffer
-            // capacity per connection, retained for the connection's
-            // whole lifetime. Start small instead; both buffers grow on
-            // demand via `reserve` in the codec/read loop.
-            in_buf: BytesMut::with_capacity(8 * 1024),
-            out_buf: BytesMut::with_capacity(8 * 1024),
+            // `2 x DEFAULT_MAX_ALLOWED_PACKET` (4 MiB each) per
+            // connection. 128 KiB is the throughput sweet spot here:
+            // big enough that common results arrive in one `read`,
+            // small enough that 64+ connections stay cheap. Buffers
+            // grow on demand and (patch below) never shrink back.
+            in_buf: BytesMut::with_capacity(128 * 1024),
+            out_buf: BytesMut::with_capacity(128 * 1024),
             codec: PacketCodec::default(),
             stream,
         }
@@ -113,12 +114,10 @@ where
         self.codec.encode(item, &mut self.out_buf)?;
         with_interrupt!(self.stream.write_all(&self.out_buf))?;
         self.out_buf.clear();
-        // extDB-RS patch: release spare capacity after an oversized
-        // outgoing packet instead of retaining it for the connection's
-        // whole lifetime (see `shrink_in_buf_if_oversized`).
-        if self.out_buf.capacity() > 64 * 1024 {
-            self.out_buf = BytesMut::with_capacity(8 * 1024);
-        }
+        // extDB-RS throughput patch: never shrink back. RAM is cheap at
+        // 64+ connections; reallocating (and fragmenting packets into
+        // extra `read`s) after every oversized packet costs more QPS
+        // than the retained capacity ever will.
         Ok(())
     }
 
@@ -145,9 +144,8 @@ where
     /// capacity above 64 KiB. The check is two compares per packet; the
     /// shrink itself is paid once per oversized packet.
     fn shrink_in_buf_if_oversized(&mut self) {
-        if self.in_buf.is_empty() && self.in_buf.capacity() > 64 * 1024 {
-            self.in_buf = BytesMut::with_capacity(8 * 1024);
-        }
+        // extDB-RS throughput patch: intentional no-op (see `write`).
+        let _ = &self.in_buf;
     }
 
     /// Returns `true` if `dst` contains the next packet.

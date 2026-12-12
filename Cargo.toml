@@ -1,6 +1,6 @@
 [package]
 name = "extdb3-rs"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 description = "extDB-RS: pure-Rust drop-in rebuild of extDB3 (Arma extension)"
 license = "GPL-3.0-or-later"
@@ -20,15 +20,20 @@ default = []
 test-app = []
 
 # Vendored mysql_common with extDB-RS patches (see vendor/mysql_common):
-# framed stream buffers start at 8 KiB per connection instead of
-# upstream's 2 x 4 MiB preallocation retained for the connection lifetime
-# (and oversized buffers shrink back after use); column definitions no
-# longer copy their five name strings (only type/flags are ever read).
+# framed stream buffers start at 128 KiB per connection and never shrink
+# back (RAM is cheap; reallocating after oversized packets costs QPS);
+# column definitions no longer copy their five name strings (only
+# type/flags are ever read). The `mysql` crate's global `buffer-pool`
+# packet pool is deliberately NOT enabled: its single process-wide
+# atomic queue bounces cache lines between all workers on every packet.
 [patch.crates-io]
 mysql_common = { path = "vendor/mysql_common" }
 
 [dependencies]
-mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "client_ed25519"] }
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "client_ed25519"] }
+mimalloc = "0.1"
+arc-swap = "1"
+crossbeam-queue = "0.3"
 md-5 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 

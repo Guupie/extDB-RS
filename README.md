@@ -24,7 +24,7 @@ path over plaintext TCP — no TLS, no server flags).
 - Windows + Linux, x86_64 only. No 32-bit builds.
 - Windows binaries are built with a static CRT (`+crt-static`): no VC++
   redistributable needed. The library depends only on system libraries.
-- Worker threads default to **1 per logical CPU** (16 on an 8-core/16-thread CPU; no legacy 6/8 caps).
+- Worker threads default to **4 per logical CPU, clamped to 8–128** (64 on an 8-core/16-thread CPU; connections are created lazily per worker).
 
 ## Install (drop-in over an existing @extDB3)
 
@@ -77,19 +77,19 @@ adopting extDB-RS. This is the one deliberate wire-visible break.
 No new keys are required; the shipped template works as-is.
 
 - `Main.Thread` / `Main.Threads` — worker threads. **Both** spellings are
-  read (`Threads` wins). Absent/0/unparsable = auto (**1 worker per
-  logical CPU**, min 2 — `available_parallelism`, i.e. SMT threads count
-  separately: 16 workers on an 8-core/16-thread CPU such as the
-  9800X3D). Manual values 1–256 are honoured; set one above the
-  logical-CPU count to oversubscribe deliberately. ⚠️ Each registered
-  database keeps up to *worker-count* pooled connections: with
-  `Thread=0` on a 64-logical-CPU host and several `[Database]`
-  sections, total connections can approach `64 × sections` — check
-  your server's `max_connections`.
+  read (`Threads` wins). Absent/0/unparsable = auto (**4 workers per
+  logical CPU, clamped to 8–128** — workers mostly block on socket RTT,
+  so 1×/CPU hard-caps throughput at `cpus / RTT`: 64 workers on an
+  8-core/16-thread CPU such as the 9800X3D). Manual values 1–256 are
+  honoured. Connections are created lazily (one sticky conn per
+  worker thread per database). ⚠️ Each registered database can grow to
+  roughly *worker-count* live connections under load: with `Thread=0`
+  on a 64-logical-CPU host (auto = 128) and several `[Database]`
+  sections, check your server's `max_connections` — or set an explicit
+  lower `Threads` value.
 - `Main.Thread Affinity` — pin worker (and reaper) threads round-robin
   to logical CPUs so they don't migrate ("flap") between cores and lose
-  cache warmth; with the default workers that's one worker per logical
-  CPU. **Default `false`** (placement left to the OS scheduler):
+  cache warmth. **Default `false`** (placement left to the OS scheduler):
   interleaved A/B measurement on the bench host showed pinning cost
   throughput at the 16-worker auto (−28% async `SELECT 1`, −13% table
   rows; see Performance notes) — a woken worker must wait for its
@@ -181,17 +181,34 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
 
 ## Performance notes
 
-- Pure-Rust `mysql` crate (v28) with a small purpose-built pool:
+- Pure-Rust `mysql` crate (v28) with a purpose-built pool:
   prepared statements are cached per connection by the crate; rows are
   streamed straight into the output buffer (no row materialisation);
-  default workers = 1 per logical CPU. Worker pinning to logical CPUs
-  (`Main.Thread Affinity`) is **off by default** — measured slower
-  than OS-scheduler placement (see the numbers below).
-  Per-connection packet buffers start at 8 KiB (vendored
-  `mysql_common` patch; they grow on demand and shrink back after
-  oversized packets), column definitions no longer copy their name
-  strings, and the crate's global packet-buffer pool caps spare
-  capacity at 256 KiB per buffer.
+  default workers = 4 per logical CPU clamped to 8–128 (connections
+  created lazily, one sticky conn per worker thread). Worker pinning
+  to logical CPUs (`Main.Thread Affinity`) is **off by default** —
+  measured slower than OS-scheduler placement (see below).
+  Per-connection packet buffers start at 128 KiB and never shrink
+  (vendored `mysql_common` patch), column definitions no longer copy
+  their name strings, and the crate's global packet-buffer pool is
+  **disabled** (one process-wide atomic queue bouncing between all
+  workers on every packet).
+
+- **Throughputmaxxing round (12 Dec 2026, after the table below):**
+  `mimalloc` global allocator (the default Win32 CRT heap serializes
+  cross-thread alloc/free; cost is extra RSS, benefit is parallelism);
+  thread-local sticky DB connections (checkout/return take no pool
+  mutex and no condvar wake — previously 2 mutex locks + 2 timer
+  syscalls + 1 wakeup per query); lock-free ring results store
+  (monotonic IDs -> masked slots; a pending `4:` poll is one atomic
+  load, no hashmap/`RwLock`/`Arc`); lock-free `SegQueue` job dispatch
+  popped one job at a time (no `JOB_BATCH=8` tail hoarding); `ArcSwap`
+  protocol/queue lookup; and FFI writes straight into Arma's output
+  buffer (`[3]`/`[5]`/`[2,"<id>"]` replies allocate nothing). Peak
+  private memory rose from ~3.7 MiB to ~30 MiB in the bench harness
+  (64 connections × 128 KiB buffers + allocator arenas + the 64k-slot
+  ring) — deliberately traded for QPS. Set `Threads` explicitly if
+  your MySQL `max_connections` cannot absorb auto-sized bursts.
 
 ### Measured: extDB3 1.033 (C++) vs extDB-RS 0.4 (Rust), 12 Dec 2026
 
@@ -328,4 +345,4 @@ and commit for the build.
 
 ### Third-party components
 
-- [`mysql_common`](vendor/mysql_common) — MIT/Apache-2.0 ([MIT](vendor/mysql_common/LICENSE-MIT) / [Apache-2.0](vendor/mysql_common/LICENSE-APACHE)), vendored fork under `vendor/mysql_common` (v0.37.3, via `[patch.crates-io]`); patches per-connection packet buffers to start at 8 KiB instead of upstream's 2 × 4 MiB preallocation.
+- [`mysql_common`](vendor/mysql_common) — MIT/Apache-2.0 ([MIT](vendor/mysql_common/LICENSE-MIT) / [Apache-2.0](vendor/mysql_common/LICENSE-APACHE)), vendored fork under `vendor/mysql_common` (v0.37.3, via `[patch.crates-io]`); patches per-connection packet buffers to start at 128 KiB and never shrink, and drops column-definition name-string copies. `mimalloc` is the global allocator (see Performance notes).
