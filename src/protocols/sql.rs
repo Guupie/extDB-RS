@@ -10,12 +10,17 @@ use super::Protocol;
 use crate::db;
 use crate::format::{append_sql_cell, RowWriter};
 use crate::pool::DatabasePool;
+use crate::slowlog::SlowQueryLog;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub struct SqlProtocol {
     pool: Arc<DatabasePool>,
     string_mode: u8,
     null_obj: bool,
+    /// Opt-in slow-query tracker (`[Log] Slow Query Log`); `None` = off,
+    /// and statements are not timed at all.
+    slow_log: Option<Arc<SlowQueryLog>>,
 }
 
 impl SqlProtocol {
@@ -35,7 +40,15 @@ impl SqlProtocol {
             pool,
             string_mode,
             null_obj,
+            slow_log: None,
         }
+    }
+
+    /// Attach the process-global slow-query tracker (builder form; the
+    /// dispatcher passes `None` when the ini opt-in is off).
+    pub fn with_slow_log(mut self, slow_log: Option<Arc<SlowQueryLog>>) -> Self {
+        self.slow_log = slow_log;
+        self
     }
 }
 
@@ -59,6 +72,8 @@ impl Protocol for SqlProtocol {
         let mut out: Vec<u8> = b"[1,[".to_vec();
         let string_mode = self.string_mode;
         let null_obj = self.null_obj;
+        // Timed only when slow logging is opted in (checkout excluded).
+        let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
         let result = {
             let mut writer = RowWriter::new(&mut out);
             db::text_query(checkout.conn(), sql, |cols, row| {
@@ -72,6 +87,11 @@ impl Protocol for SqlProtocol {
                 Ok(())
             })
         };
+        // Recorded on success and error alike: a query that fails slowly
+        // (timeout, lock wait) is exactly what the log is for.
+        if let (Some(slow), Some(start)) = (&self.slow_log, &slow_start) {
+            slow.record(start.elapsed(), || format!("SQL: {sql}"));
+        }
         match result {
             Ok(_) => {
                 out.extend_from_slice(b"]]");

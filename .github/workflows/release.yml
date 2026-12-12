@@ -303,7 +303,7 @@ jobs:
             Windows builds use a static CRT. Linux builds are built on
             Ubuntu 22.04 (glibc 2.35 baseline).
 
-            extDB-RS reports `9:VERSION` as `0.1`; relax the stock
+            extDB-RS reports `9:VERSION` as `0.4`; relax the stock
             `parseNumber < 1.026` SQF gate when adopting it (see README).
           draft: true
           prerelease: ${{ needs.detect.outputs.prerelease }}

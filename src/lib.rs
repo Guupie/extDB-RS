@@ -24,6 +24,7 @@ pub mod format;
 pub mod logger;
 pub mod pool;
 pub mod protocols;
+pub mod slowlog;
 pub mod sqfparser;
 pub mod timeutil;
 

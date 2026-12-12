@@ -23,9 +23,9 @@ path over plaintext TCP — no TLS, no server flags).
    `addons/extdb3.pbo` unchanged.
 4. Start the server.
 
-### ⚠️ `9:VERSION` returns `"0.3"` — fix your SQF version gate
+### ⚠️ `9:VERSION` returns `"0.4"` — fix your SQF version gate
 
-extDB-RS reports version `0.3` (crate version). The bundled PBO only
+extDB-RS reports version `0.4` (crate version). The bundled PBO only
 checks that the reply is non-empty, so the addon loads fine — **but**
 the community init examples (`init_sql_example.sqf` /
 `init_sql_custom_example.sqf`) and frameworks in the Altis Life family
@@ -85,6 +85,18 @@ No new keys are required; the shipped template works as-is.
   `extdb3-conf-<8 random chars>.ini` after loading (direct-next-to-library
   discovery only, as before).
 - `Log.Flush` — flush the log file after every record (default on).
+- `Log.Slow Query Log` — **opt-in** (default off) slow-query logging to
+  the main log. No fixed-ms threshold: each statement (SQL + SQL_CUSTOM,
+  connection checkout excluded) is judged against the **global typical**
+  statement time so far — the geometric mean of all statement durations
+  this run, with the cutoff widened by their log-space spread (`sigma`):
+  slow ≥ max(8 × typical, e^(3σ) × typical, 1 ms); very-slow ≥
+  max(32 × typical, e^(5σ) × typical, 10 ms). The first 64 statements
+  only form the baseline, and when off statements aren't timed at all.
+  Example line:
+  `SlowQuery[slow] duration=5.000ms typical=0.100ms cutoff=1.000ms ratio=50.0x samples=12345 stmt="SQL_CUSTOM GetMoney#1 (text): SELECT ..."`
+  Lines include the statement text (SQL_CUSTOM ini templates, never
+  bound/substituted values) — leave off if raw SQL may carry secrets.
 
 Config discovery: next to the library first, then one directory up
 (`extdb3-conf*.ini`, deterministic). Missing file or `Version != 1`
@@ -111,7 +123,7 @@ bool-conversion directionality, positional OUTPUT options…).
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays apply only the selected
    component (original switch fell through cumulatively).
 4. `UPTIME2` works unlocked too.
-5. `9:VERSION` → `"0.3"` (see warning above).
+5. `9:VERSION` → `"0.4"` (see warning above).
 6. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare
    `objNull`); `time` input emits a validated `'YYYY-MM-DD HH:MM:SS'`
    literal (was raw array text); prepared `mysql_escape` is a no-op;
@@ -160,7 +172,7 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
   strings, and the crate's global packet-buffer pool caps spare
   capacity at 256 KiB per buffer.
 
-### Measured: extDB3 1.033 (C++) vs extDB-RS 0.3 (Rust), 12 Dec 2026
+### Measured: extDB3 1.033 (C++) vs extDB-RS 0.4 (Rust), 12 Dec 2026
 
 Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
 against MySQL 8.4.13 on the LAN (<1 ms RTT). Binaries: stock

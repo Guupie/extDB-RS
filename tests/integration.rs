@@ -48,6 +48,38 @@ fn call_small(ext: &Ext, input: &str, limit: usize) -> Vec<u8> {
     ext.call(input.as_bytes(), limit)
 }
 
+fn make_ext_slow_log(tag: &str) -> (Ext, PathBuf) {
+    let dir = temp_dir(tag);
+    let port = env_or("EXTDB_TEST_PORT", "3306");
+    let host = env_or("EXTDB_TEST_HOST", "127.0.0.1");
+    let ini = format!(
+        "[Main]\nVersion = 1\nThread = 2\n\n[Log]\nFlush = true\nSlow Query Log = true\n\n[TestDB]\nIP = {host}\nPort = {port}\nUsername = {}\nPassword = {}\nDatabase = mysql\n",
+        env_or("EXTDB_TEST_ROOT_USER", "root"),
+        env_or("EXTDB_TEST_ROOT_PASS", "rootpw"),
+    );
+    std::fs::write(dir.join("extdb3-conf.ini"), ini).unwrap();
+    (Ext::new_at_base(&dir), dir)
+}
+
+fn read_all_logs(dir: &Path) -> String {
+    let mut out = String::new();
+    let mut stack = vec![dir.join("logs")];
+    while let Some(d) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&d) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(text) = std::fs::read_to_string(&path) {
+                    out.push_str(&text);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
 fn cleanup(ext: Ext, dir: &Path) {
     ext.stop();
     drop(ext);
@@ -459,4 +491,70 @@ fn full_matrix() {
     cleanup(probe, &probe_dir);
 
     cleanup(root, &root_dir);
+}
+
+#[test]
+#[ignore = "requires a live MySQL/MariaDB server (see docker-compose.yml)"]
+fn slow_query_log_end_to_end() {
+    if std::env::var_os("EXTDB_TEST_DB").is_none() {
+        eprintln!("EXTDB_TEST_DB not set; skipping slow-query-log test");
+        return;
+    }
+    let (ext, dir) = make_ext_slow_log("slowlog");
+    assert!(ext.info().slow_query_log, "Slow Query Log opt-in parsed");
+    assert_eq!(call(&ext, "9:ADD_DATABASE:TestDB"), "[1]");
+    assert_eq!(call(&ext, "9:ADD_DATABASE_PROTOCOL:TestDB:SQL:SQLR"), "[1]");
+
+    // Baseline: >64 fast statements form the global typical time.
+    for _ in 0..80 {
+        assert_eq!(call(&ext, "0:SQLR:SELECT 1"), "[1,[[1]]]");
+    }
+
+    // Raw SQL path: a 200ms sleep is a very-slow outlier vs ~sub-ms typical.
+    let r = call(&ext, "0:SQLR:SELECT SLEEP(0.2)");
+    assert!(r.starts_with("[1,"), "sleep result: {r}");
+
+    // SQL_CUSTOM text + prepared paths (labels use the ini template).
+    let custom_dir = dir.join("sql_custom");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(
+        custom_dir.join("sleep.ini"),
+        "[Default]\nVersion = 1\n\n\
+         [SleepPrep]\nSQL1_1 = SELECT SLEEP(?)\nSQL1_INPUTS = string-1\nOUTPUT =\nPrepared Statement = true\n\n\
+         [SleepText]\nSQL1_1 = SELECT SLEEP($CUSTOM_1$)\nSQL1_INPUTS = string-1\nOUTPUT =\nPrepared Statement = false\n",
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            &ext,
+            "9:ADD_DATABASE_PROTOCOL:TestDB:SQL_CUSTOM:CUSTOM:sleep.ini"
+        ),
+        "[1]"
+    );
+    assert!(call(&ext, "0:CUSTOM:SleepText:0.2").starts_with("[1,"));
+    assert!(call(&ext, "0:CUSTOM:SleepPrep:0.2").starts_with("[1,"));
+
+    ext.stop();
+    let logs = read_all_logs(&dir);
+    let slow_lines: Vec<&str> = logs.lines().filter(|l| l.contains("SlowQuery[")).collect();
+    assert!(
+        slow_lines.iter().any(|l| l.contains("SlowQuery[very-slow]")
+            && l.contains("duration=")
+            && l.contains("typical=")
+            && l.contains("stmt=\"SQL: SELECT SLEEP(0.2)\"")),
+        "raw SQL slow line missing; lines={slow_lines:?}\nlogs:\n{logs}"
+    );
+    assert!(
+        slow_lines
+            .iter()
+            .any(|l| l.contains("SQL_CUSTOM SleepText#1 (text): SELECT SLEEP($CUSTOM_1$)")),
+        "text slow line missing; lines={slow_lines:?}"
+    );
+    assert!(
+        slow_lines
+            .iter()
+            .any(|l| l.contains("SQL_CUSTOM SleepPrep#1 (prepared): SELECT SLEEP(?)")),
+        "prepared slow line missing; lines={slow_lines:?}"
+    );
+    cleanup(ext, &dir);
 }

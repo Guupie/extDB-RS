@@ -23,6 +23,7 @@ use crate::protocols::log::LogProtocol;
 use crate::protocols::sql::SqlProtocol;
 use crate::protocols::sql_custom::{self, SqlCustomProtocol};
 use crate::protocols::Protocol;
+use crate::slowlog::SlowQueryLog;
 use crate::timeutil;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -45,6 +46,8 @@ pub struct ExtInfo {
     /// Whether worker threads are pinned to logical CPUs (round-robin).
     /// `false` when disabled in config or unavailable on the platform.
     pub pin_threads: bool,
+    /// Whether slow-query logging is opted in (`Log.Slow Query Log`).
+    pub slow_query_log: bool,
 }
 
 #[derive(Debug)]
@@ -172,6 +175,9 @@ struct Shared {
     stmt_cache_size: Arc<AtomicUsize>,
     custom_stmt_total: AtomicUsize,
     logger: Arc<Logger>,
+    /// Process-global slow-query tracker; `None` when not opted in.
+    /// Kept across RESET like the results store and ID counter.
+    slow_log: Option<Arc<SlowQueryLog>>,
     base_path: PathBuf,
     log_dir: PathBuf,
 }
@@ -390,6 +396,14 @@ impl Ext {
         }
         let pin_threads = !cpus.is_empty();
 
+        // Opt-in only: absent/false/invalid leaves `slow_log` as `None`,
+        // and the SQL protocols then skip timing entirely.
+        let slow_query_log = resolve_slow_query_log(&ini, &logger);
+        let slow_log = slow_query_log.then(|| Arc::new(SlowQueryLog::new(logger.clone())));
+        if slow_query_log {
+            logger.info("extDB3: Slow Query Log enabled (global typical cutoff)");
+        }
+
         let shared = Arc::new(Shared {
             protocols: RwLock::new(HashMap::new()),
             pools: RwLock::new(HashMap::new()),
@@ -398,6 +412,7 @@ impl Ext {
             stmt_cache_size: Arc::new(AtomicUsize::new(64)),
             custom_stmt_total: AtomicUsize::new(0),
             logger: logger.clone(),
+            slow_log: slow_log.clone(),
             base_path: base_path.clone(),
             log_dir: log_dir.clone(),
         });
@@ -409,6 +424,7 @@ impl Ext {
                 allow_reset,
                 max_threads,
                 pin_threads,
+                slow_query_log,
             },
             config: ini,
             shared,
@@ -801,7 +817,10 @@ impl Ext {
                     return b"[0,\"Failed to Load Protocol\"]".to_vec();
                 };
                 if protocol.eq_ignore_ascii_case("SQL") {
-                    Ok(Arc::new(SqlProtocol::new(pool, init_data)))
+                    Ok(Arc::new(
+                        SqlProtocol::new(pool, init_data)
+                            .with_slow_log(self.shared.slow_log.clone()),
+                    ))
                 } else if protocol.eq_ignore_ascii_case("SQL_CUSTOM") {
                     match self.make_sql_custom(pool, init_data) {
                         Some(p) => Ok(p),
@@ -896,7 +915,9 @@ impl Ext {
                 .stmt_cache_size
                 .store(total.max(64), Ordering::Relaxed);
         }
-        Some(Arc::new(SqlCustomProtocol::new(pool, loaded)))
+        Some(Arc::new(
+            SqlCustomProtocol::new(pool, loaded).with_slow_log(self.shared.slow_log.clone()),
+        ))
     }
 
     // ------------------------------------------------------------------
@@ -1204,6 +1225,19 @@ fn chunk_end(bytes: &[u8], start: usize, limit: usize) -> usize {
         end = start + 1;
     }
     end
+}
+
+/// Opt-in slow-query logging (`Log.Slow Query Log`, default off). Strict
+/// like the thread count: a present-but-unparsable value is logged and
+/// treated as off, rather than silently picking a side.
+fn resolve_slow_query_log(ini: &IniFile, logger: &Logger) -> bool {
+    match ini.get_bool_strict("Log", "Slow Query Log", false) {
+        Ok(v) => v,
+        Err(e) => {
+            logger.info(&format!("extDB3: {e}; disabling Slow Query Log"));
+            false
+        }
+    }
 }
 
 fn resolve_threads(ini: &IniFile, logger: &Logger) -> usize {
@@ -1574,6 +1608,33 @@ mod tests {
         #[cfg(not(any(windows, target_os = "linux")))]
         assert!(!ext.info().pin_threads, "no affinity API on this platform");
         assert_eq!(ext.info().pin_threads, !ext.cpus.is_empty());
+        ext.stop();
+    }
+
+    #[test]
+    fn slow_query_log_config() {
+        // Default (absent): off, no tracker.
+        let ext = make_ext("slowlogdefault", "");
+        assert!(!ext.info().slow_query_log);
+        assert!(ext.shared.slow_log.is_none());
+        ext.stop();
+
+        // Explicitly enabled via [Log].
+        let base = temp_base("slowlogon");
+        let ini =
+            IniFile::parse("[Main]\nVersion = 1\n[Log]\nFlush = true\nSlow Query Log = true\n")
+                .unwrap();
+        let ext = Ext::from_parts(ini, base, None);
+        assert!(ext.info().slow_query_log);
+        assert!(ext.shared.slow_log.is_some());
+        ext.stop();
+
+        // Invalid value: logged, off (never silently on).
+        let base = temp_base("slowlogbad");
+        let ini = IniFile::parse("[Main]\nVersion = 1\n[Log]\nSlow Query Log = banana\n").unwrap();
+        let ext = Ext::from_parts(ini, base, None);
+        assert!(!ext.info().slow_query_log);
+        assert!(ext.shared.slow_log.is_none());
         ext.stop();
     }
 

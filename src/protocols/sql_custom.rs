@@ -22,11 +22,13 @@ use crate::format::{
     append_custom_cell, transform_input, InputValue, RowWriter, SqlOption, TransformError,
 };
 use crate::pool::{Checkout, DatabasePool};
+use crate::slowlog::SlowQueryLog;
 use crate::sqfparser;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct StatementDef {
@@ -51,6 +53,9 @@ pub struct Call {
 pub struct SqlCustomProtocol {
     pool: Arc<DatabasePool>,
     calls: HashMap<String, Call>,
+    /// Opt-in slow-query tracker (`[Log] Slow Query Log`); `None` = off,
+    /// and statements are not timed at all.
+    slow_log: Option<Arc<SlowQueryLog>>,
 }
 
 pub struct LoadedCustom {
@@ -324,7 +329,15 @@ impl SqlCustomProtocol {
         SqlCustomProtocol {
             pool,
             calls: loaded.calls,
+            slow_log: None,
         }
+    }
+
+    /// Attach the process-global slow-query tracker (builder form; the
+    /// dispatcher passes `None` when the ini opt-in is off).
+    pub fn with_slow_log(mut self, slow_log: Option<Arc<SlowQueryLog>>) -> Self {
+        self.slow_log = slow_log;
+        self
     }
 
     pub fn prepared_count(calls: &HashMap<String, Call>) -> usize {
@@ -443,6 +456,7 @@ fn transform_token(
 impl SqlCustomProtocol {
     fn run_text_attempt(
         &self,
+        call_name: &str,
         call: &Call,
         tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
@@ -452,7 +466,7 @@ impl SqlCustomProtocol {
         let mut scratch: Vec<u8> = Vec::new();
         {
             let mut writer = RowWriter::new(&mut out);
-            for stmt in &call.sql {
+            for (stmt_idx, stmt) in call.sql.iter().enumerate() {
                 // Transform each input option (list order = placeholder order).
                 let mut transformed: Vec<Vec<u8>> = Vec::with_capacity(stmt.input_options.len());
                 for opt in &stmt.input_options {
@@ -468,6 +482,10 @@ impl SqlCustomProtocol {
                     }
                 }
                 let sql = substitute_single_pass(&stmt.sql, &transformed);
+                // Slow-log timing covers the DB execution only (checkout
+                // excluded); the label uses the ini template, never the
+                // substituted values.
+                let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
                 let result = db::text_query(checkout.conn(), &sql, |cols, row| {
                     format_row(
                         &mut writer,
@@ -478,6 +496,12 @@ impl SqlCustomProtocol {
                         &mut scratch,
                     )
                 });
+                if let (Some(slow), Some(start)) = (&self.slow_log, &slow_start) {
+                    let n = stmt_idx + 1;
+                    slow.record(start.elapsed(), || {
+                        format!("SQL_CUSTOM {call_name}#{n} (text): {}", stmt.sql)
+                    });
+                }
                 match result {
                     Ok(id) => insert_id = id,
                     Err(e) => {
@@ -494,6 +518,7 @@ impl SqlCustomProtocol {
 
     fn run_prepared_attempt(
         &self,
+        call_name: &str,
         call: &Call,
         tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
@@ -503,7 +528,7 @@ impl SqlCustomProtocol {
         let mut scratch: Vec<u8> = Vec::new();
         {
             let mut writer = RowWriter::new(&mut out);
-            for stmt in &call.sql {
+            for (stmt_idx, stmt) in call.sql.iter().enumerate() {
                 let mut params: Vec<mysql::Value> = Vec::with_capacity(stmt.input_options.len());
                 for opt in &stmt.input_options {
                     let token = token_for(tokens, opt)?;
@@ -515,6 +540,8 @@ impl SqlCustomProtocol {
                         }
                     }
                 }
+                // See run_text_attempt: DB execution only, template label.
+                let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
                 let result = db::prep_execute(checkout.conn(), &stmt.sql, params, |cols, row| {
                     format_row(
                         &mut writer,
@@ -525,6 +552,12 @@ impl SqlCustomProtocol {
                         &mut scratch,
                     )
                 });
+                if let (Some(slow), Some(start)) = (&self.slow_log, &slow_start) {
+                    let n = stmt_idx + 1;
+                    slow.record(start.elapsed(), || {
+                        format!("SQL_CUSTOM {call_name}#{n} (prepared): {}", stmt.sql)
+                    });
+                }
                 match result {
                     Ok(id) => insert_id = id,
                     Err(e) => {
@@ -611,15 +644,10 @@ impl Protocol for SqlCustomProtocol {
         };
         // Borrowed lookup on the valid-UTF-8 fast path (call names are
         // ASCII); the lossy owned key is only built for invalid bytes,
-        // preserving the previous lookup semantics exactly.
-        let lossy_callname;
-        let call = match std::str::from_utf8(callname_bytes) {
-            Ok(name) => self.calls.get(name),
-            Err(_) => {
-                lossy_callname = String::from_utf8_lossy(callname_bytes).into_owned();
-                self.calls.get(&lossy_callname)
-            }
-        };
+        // preserving the previous lookup semantics exactly. The name is
+        // also the slow-log label prefix.
+        let call_name: Cow<'_, str> = String::from_utf8_lossy(callname_bytes);
+        let call = self.calls.get(call_name.as_ref());
         let call = match call {
             Some(c) => c,
             None => return b"[0,\"Error No Custom Call Not Found\"]".to_vec(),
@@ -652,9 +680,9 @@ impl Protocol for SqlCustomProtocol {
                 Err(e) => return e.error_string().to_vec(),
             };
             let outcome = if call.prepared {
-                self.run_prepared_attempt(call, &tokens, &mut checkout)
+                self.run_prepared_attempt(&call_name, call, &tokens, &mut checkout)
             } else {
-                self.run_text_attempt(call, &tokens, &mut checkout)
+                self.run_text_attempt(&call_name, call, &tokens, &mut checkout)
             };
             // Checkout drops here: returns conn unless marked bad.
             match outcome {
