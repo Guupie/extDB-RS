@@ -6,11 +6,13 @@ name: Release
 # SHA-256 (`git init --object-format=sha256`); GIT_DEFAULT_HASH on each
 # checkout step is a fallback if that detection fails.
 
+# No paths filter: the detect job gates on whether a release already
+# exists for the current version, so it is cheap and idempotent on every
+# push — and a source-only fix pushed after a failed release attempt
+# re-triggers a release without needing a Cargo.toml change.
 on:
   push:
     branches: [main]
-    paths:
-      - Cargo.toml
   workflow_dispatch:
 
 permissions:
@@ -69,18 +71,19 @@ jobs:
             exit 1
           fi
 
+          tag="v$version"
+
+          # Release iff no release exists for this version yet. A published
+          # release always carries its git tag, so tag existence is the
+          # release check (fetch-depth: 0 fetches all tags). A failed
+          # attempt (build failure, failed publish) leaves no tag and is
+          # retried on the next push/dispatch, even when [package].version
+          # is unchanged. (Previously this compared against the previous
+          # commit's version, which permanently skipped any version whose
+          # first release attempt had failed.)
           bumped=true
-          if [ "${{ github.event_name }}" = "push" ]; then
-            before="${{ github.event.before }}"
-            if [ -n "$before" ] && ! [[ "$before" =~ ^0+$ ]] && git cat-file -e "${before}:Cargo.toml" 2>/dev/null; then
-              previous_file=$(mktemp)
-              git show "${before}:Cargo.toml" > "$previous_file"
-              previous=$(parse_version "$previous_file")
-              rm -f "$previous_file"
-              if [ -n "$previous" ] && [ "$previous" = "$version" ]; then
-                bumped=false
-              fi
-            fi
+          if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
+            bumped=false
           fi
 
           prerelease=false
@@ -90,15 +93,15 @@ jobs:
 
           {
             echo "version=$version"
-            echo "tag=v$version"
+            echo "tag=$tag"
             echo "bumped=$bumped"
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
 
           if [ "$bumped" = "true" ]; then
-            echo "extDB-RS version $version will be released."
+            echo "No release for $tag yet; extDB-RS version $version will be released."
           else
-            echo "Version $version was already released; nothing to build."
+            echo "Release $tag already exists; nothing to build."
           fi
 
   verify:
@@ -313,7 +316,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
           TAG: ${{ needs.detect.outputs.tag }}
         run: |
           set -euo pipefail
