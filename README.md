@@ -1,5 +1,19 @@
 # extDB-RS
 
+<div align="center">
+
+[![Build status](https://img.shields.io/github/actions/workflow/status/tall1on/extDB-RS/build.yml?branch=main&style=flat-square&label=build)](https://github.com/tall1on/extDB-RS/actions/workflows/build.yml)
+[![Release status](https://img.shields.io/github/actions/workflow/status/tall1on/extDB-RS/release.yml?branch=main&style=flat-square&label=release)](https://github.com/tall1on/extDB-RS/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/tall1on/extDB-RS?style=flat-square&sort=semver)](https://github.com/tall1on/extDB-RS/releases/latest)
+[![Total downloads (all releases)](https://img.shields.io/github/downloads/tall1on/extDB-RS/total?style=flat-square&label=total%20downloads)](https://github.com/tall1on/extDB-RS/releases)
+
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](https://github.com/tall1on/extDB-RS/blob/main/LICENSE)
+[![Platform: Windows | Linux x86_64](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20x86__64-informational?style=flat-square)](https://github.com/tall1on/extDB-RS/releases/latest)
+[![Stars](https://img.shields.io/github/stars/tall1on/extDB-RS?style=flat-square)](https://github.com/tall1on/extDB-RS)
+[![Forks](https://img.shields.io/github/forks/tall1on/extDB-RS?style=flat-square)](https://github.com/tall1on/extDB-RS/forks)
+
+</div>
+
 A pure-Rust, drop-in rebuild of [extDB3](https://bitbucket.org/torndeco/extdb3)
 1.032 for Arma 3 dedicated servers — same `@extDB3/` layout, same
 `extdb3-conf.ini`, same `sql_custom/*.ini`, same addon PBO, same SQF wire
