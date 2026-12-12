@@ -3,6 +3,23 @@
 #        EXTDB_TEST_DB=1 EXTDB_TEST_PORT=13306 cargo test --test integration -- --ignored
 #        docker compose --profile mysql84 down -v
 services:
+  # MySQL 9.7 LTS. No --mysql-native-password=ON here (unlike mysql84):
+  # the plugin was removed in MySQL 9.x, so the option is unknown to the
+  # server. The integration test's native-password case falls back to a
+  # default-plugin (caching_sha2_password) account on this service.
+  mysql97:
+    image: mysql:9.7
+    profiles: ["mysql97"]
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpw
+      MYSQL_DATABASE: extdbtest
+    ports: ["13311:3306"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
   mysql84:
     image: mysql:8.4
     profiles: ["mysql84"]

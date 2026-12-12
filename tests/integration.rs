@@ -144,20 +144,23 @@ fn user_case(tag: &str, user: &str, pass: &str, expect_sha2_cold: bool) {
     );
 
     // Schema (idempotent per-user run is fine: same table reused).
-    let ddl = "CREATE TABLE IF NOT EXISTS types_test (id INT PRIMARY KEY AUTO_INCREMENT, f FLOAT, d DOUBLE, dec DECIMAL(10,4), dt DATE, ts DATETIME, tm TIME, txt VARCHAR(50), bl BLOB, js JSON, en ENUM('a','b'), st SET('x','y'))";
+    // NB: the DECIMAL column must not be named `dec` — DEC is a DECIMAL
+    // synonym/type keyword, so a bare `dec` column name is a syntax error
+    // on every MySQL/MariaDB version (ERROR 1064 near 'dec DECIMAL...').
+    let ddl = "CREATE TABLE IF NOT EXISTS types_test (id INT PRIMARY KEY AUTO_INCREMENT, f FLOAT, d DOUBLE, decv DECIMAL(10,4), dt DATE, ts DATETIME, tm TIME, txt VARCHAR(50), bl BLOB, js JSON, en ENUM('a','b'), st SET('x','y'))";
     let r = call(&ext, &format!("0:SQLR:{ddl}"));
     assert!(r.starts_with("[1,"), "DDL failed: {r}");
 
     // Clean slate for deterministic goldens (TRUNCATE resets AUTO_INCREMENT).
     let _ = call(&ext, "0:SQLR:TRUNCATE TABLE types_test");
-    let ins = "INSERT INTO types_test (f,d,dec,dt,ts,tm,txt,bl,js,en,st) VALUES (1.5,2.25,123.4500,'2024-02-29','2024-02-29 01:02:03','838:59:59','héllo','blobdata','{\"k\":1}','a','x,y')";
+    let ins = "INSERT INTO types_test (f,d,decv,dt,ts,tm,txt,bl,js,en,st) VALUES (1.5,2.25,123.4500,'2024-02-29','2024-02-29 01:02:03','838:59:59','héllo','blobdata','{\"k\":1}','a','x,y')";
     let r = call(&ext, &format!("0:SQLR:{ins}"));
     assert!(r.starts_with("[1,"), "INSERT failed: {r}");
 
     // Numeric/date goldens via raw SQL protocol (exact).
     let r = call(
         &ext,
-        "0:SQLR:SELECT f,d,dec,dt,ts,tm FROM types_test WHERE id=1",
+        "0:SQLR:SELECT f,d,decv,dt,ts,tm FROM types_test WHERE id=1",
     );
     assert_eq!(
         r, "[1,[[1.5,2.25,123.4500,[2024,2,29],[2024,2,29,1,2,3],[838,59,59]]]]",

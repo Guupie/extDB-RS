@@ -206,7 +206,7 @@ cargo run --features test-app --bin extdb3-test   # type: test | quit | extDB3 c
 
 Unit tests need no database: `cargo test --lib`.
 Integration tests need a server (see `docker-compose.yml` profiles
-`mysql84`, `mysql80`, `mysql57`, `mariadb114`, `mariadb1011`):
+`mysql97`, `mysql84`, `mysql80`, `mysql57`, `mariadb114`, `mariadb1011`):
 
 ```bash
 docker compose --profile mysql84 up -d --wait

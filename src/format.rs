@@ -316,8 +316,9 @@ fn format_time_literal(dt: (u16, u8, u8, u8, u8, u8)) -> Vec<u8> {
 /// (strip → beguid → bool → null → remove/add escape quotes → remove quotes
 /// → stringify → time → mysql_escape), with the deliberate fixes:
 /// text `null` emits SQL `NULL`; text `time` emits a validated
-/// `'YYYY-MM-DD HH:MM:SS'` literal; prepared `mysql_escape` is a no-op;
-/// strip mode 2 on input aborts in both modes.
+/// `'YYYY-MM-DD HH:MM:SS'` literal; prepared `mysql_escape` and
+/// `stringify`/`stringify2` quote-wrapping are no-ops (the value is
+/// bound, not interpolated); strip mode 2 on input aborts in both modes.
 pub fn transform_input(
     token: &[u8],
     opt: &SqlOption,
@@ -393,10 +394,14 @@ fn transform_input_cow<'a>(
     if opt.string_remove_quotes {
         buf = erase_any_cow(buf, b"\"'").0;
     }
-    if opt.stringify {
+    // Quote-wrapping constructs a text-mode SQL literal; in prepared mode
+    // the value is bound as a parameter (already a string), so wrapping
+    // would corrupt it with literal quote bytes (e.g. id = '"1"' never
+    // matches). Same rationale as the prepared mysql_escape no-op below.
+    if !prepared && opt.stringify {
         buf = wrap_cow(buf, b'"');
     }
-    if opt.stringify2 {
+    if !prepared && opt.stringify2 {
         buf = wrap_cow(buf, b'\'');
     }
     if opt.time_convert {
@@ -1154,6 +1159,20 @@ mod tests {
         assert_eq!(
             transform_input(b"abc", &o, b"", 0, false),
             Ok(InputValue::Text(b"'abc'".to_vec()))
+        );
+        // stringify/stringify2 are no-ops in prepared mode: the value is
+        // bound as a parameter, not interpolated as a quoted literal.
+        let mut o = opt();
+        o.stringify = true;
+        assert_eq!(
+            transform_input(b"abc", &o, b"", 0, true),
+            Ok(InputValue::Text(b"abc".to_vec()))
+        );
+        let mut o = opt();
+        o.stringify2 = true;
+        assert_eq!(
+            transform_input(b"abc", &o, b"", 0, true),
+            Ok(InputValue::Text(b"abc".to_vec()))
         );
         // remove/add escape quotes + remove_quotes
         let mut o = opt();

@@ -239,7 +239,9 @@ jobs:
         run: |
           PY=$(command -v python3 || command -v python)
           ls -la dist/@extDB3
-          "$PY" scripts/smoke_test.py "dist/@extDB3/$(ls dist/@extDB3 | grep -E 'extDB3_x64\\.(dll|so)' | head -1)"
+          lib=$(ls dist/@extDB3 | grep -E 'extDB3_x64\.(dll|so)' | head -1)
+          test -n "$lib"
+          "$PY" scripts/smoke_test.py "dist/@extDB3/$lib"
 
       - name: Zip release asset
         shell: bash
