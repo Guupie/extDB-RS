@@ -33,16 +33,6 @@ pub mod timeutil;
 
 pub use ext::Ext;
 
-/// Throughputmaxxing allocator: the default Win32 CRT heap serializes
-/// fine-grained alloc/free across our 16–64 worker threads (plus the
-/// Arma calling thread) — job payloads are allocated on the submit
-/// thread and freed on workers, results the reverse. `mimalloc` gives
-/// per-thread arenas at the cost of extra RSS (cheap here) and removes
-/// that global heap lock from every query / poll. Mirrors why the
-/// original C++ extension shipped `tbbmalloc_x64.dll` next to the DLL.
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 static EXT: OnceLock<Ext> = OnceLock::new();
 
 /// Lock a mutex, recovering from poisoning. Every lock in this crate guards
@@ -212,19 +202,9 @@ pub extern "C" fn RVExtension(output: *mut c_char, output_size: c_int, function:
     // async jobs, which own their data.
     let input = unsafe { CStr::from_ptr(function) }.to_bytes();
     let limit = (output_size - 1) as usize;
-    // Zero-alloc FFI path: dispatch writes directly into Arma's output
-    // buffer. `[3]` / `[5]` / `[2,"<id>"]` replies allocate nothing at
-    // all; payloads copy exactly once (DB buffer -> Arma buffer).
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut sink = unsafe { ext::Output::ffi(output as *mut u8, limit) };
-        global_ext().call_into(input, limit, &mut sink);
-        sink.finish();
-    }));
-    if caught.is_err() {
-        write_output(
-            output,
-            output_size,
-            b"[0,\"Error extDB3Exception Exception\"]",
-        );
-    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        global_ext().call(input, limit)
+    }))
+    .unwrap_or_else(|_| b"[0,\"Error extDB3Exception Exception\"]".to_vec());
+    write_output(output, output_size, &result);
 }

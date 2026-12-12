@@ -9,21 +9,13 @@
 //! `4:` get single-part, `5:` get multi-part (chunked with an offset
 //! cursor), `9:` system/setup commands. IDs start at 100 (`AtomicU64`).
 //!
-//! Throughputmaxxing dispatch (2026-12-12): lock-free ring results
-//! store (monotonic IDs index slots by mask; pending poll = one atomic
-//! load), lock-free SegQueue jobs (one pop per job, no batch hoarding),
-//! `ArcSwap` protocol/queue lookup, `mimalloc` global allocator, and
-//! FFI writes straight into Arma's output buffer.
-//!
 //! Deliberate fixes vs the original: `2:`/`0:` protocol existence checks
 //! use a local input length (no shared mutable parse state); effective
 //! output limit is `outputSize - 1` everywhere; multi-part chunks split
 //! on UTF-8 char boundaries; `UPTIME2` also works unlocked; worker count
-//! defaults to 4x logical CPUs clamped to [8, 128] (workers block on
-//! socket RTT, so 1x/CPU hard-caps QPS at `cpus / RTT`; explicit ini
-//! values capped at 256). `available_parallelism` counts logical CPUs
-//! (SMT threads), not physical cores - on a 9800X3D (8 cores / 16
-//! threads) auto is 64, not 16.
+//! defaults to 1× logical CPUs (no 8 cap; explicit ini values capped at
+//! 256). `available_parallelism` counts logical CPUs (SMT threads), not
+//! physical cores — on a 9800X3D (8 cores / 16 threads) auto is 16, not 32.
 //! Worker (and reaper) threads can be pinned round-robin to logical
 //! CPUs (`Main.Thread Affinity`, off by default — measured slower, see
 //! [`crate::affinity`]); the calling Arma thread is never rebound.
@@ -38,11 +30,9 @@ use crate::protocols::sql_custom::{self, SqlCustomProtocol};
 use crate::protocols::Protocol;
 use crate::slowlog::SlowQueryLog;
 use crate::timeutil;
-use arc_swap::{ArcSwap, ArcSwapOption};
-use crossbeam_queue::SegQueue;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -80,7 +70,6 @@ struct StoredResult {
 /// inside means the result was already taken by a retrieval.
 struct ResultCell {
     inner: Mutex<Option<StoredResult>>,
-    ready: AtomicBool,
 }
 
 impl ResultCell {
@@ -91,7 +80,6 @@ impl ResultCell {
                 message: Vec::new(),
                 offset: 0,
             })),
-            ready: AtomicBool::new(false),
         })
     }
 
@@ -102,7 +90,6 @@ impl ResultCell {
                 message,
                 offset: 0,
             })),
-            ready: AtomicBool::new(true),
         })
     }
 
@@ -112,73 +99,6 @@ impl ResultCell {
             message,
             offset: 0,
         });
-        self.ready.store(true, Ordering::Release);
-    }
-}
-
-/// Caller-owned output sink for one `RVExtension` call. `Vec` backs the
-/// `Ext::call` compatibility API (tests); `Ffi` writes **directly into
-/// Arma's `output` buffer** — static replies like `[3]`, `[5]` and
-/// `[2,"<id>"]` never allocate, and payloads copy exactly once.
-pub enum Output<'a> {
-    Vec(&'a mut Vec<u8>),
-    Ffi {
-        ptr: *mut u8,
-        limit: usize,
-        len: usize,
-    },
-}
-
-impl<'a> Output<'a> {
-    /// # Safety: `ptr` must point to `limit + 1` writable bytes (Arma's
-    /// `output`/`outputSize` contract) for the duration of the call.
-    pub unsafe fn ffi(ptr: *mut u8, limit: usize) -> Self {
-        Output::Ffi { ptr, limit, len: 0 }
-    }
-
-    pub fn push_slice(&mut self, bytes: &[u8]) {
-        match self {
-            Output::Vec(v) => v.extend_from_slice(bytes),
-            Output::Ffi { ptr, limit, len } => {
-                // C-string semantics: payload stops at first NUL.
-                let upto = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-                let n = upto.min(limit.saturating_sub(*len));
-                if n > 0 && !ptr.is_null() {
-                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(*len), n) };
-                    *len += n;
-                }
-            }
-        }
-    }
-
-    pub fn push_u64(&mut self, v: u64) {
-        let mut buf = [0u8; 20];
-        let mut n = v;
-        let mut i = buf.len();
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        self.push_slice(&buf[i..]);
-    }
-
-    pub fn push_id_reply(&mut self, id: u64) {
-        self.push_slice(b"[2,\"");
-        self.push_u64(id);
-        self.push_slice(b"\"]");
-    }
-
-    /// NUL-terminate the FFI buffer (no-op for the Vec sink).
-    pub fn finish(&mut self) {
-        if let Output::Ffi { ptr, len, .. } = self {
-            if !ptr.is_null() {
-                unsafe { *ptr.add(*len) = 0 };
-            }
-        }
     }
 }
 
@@ -194,7 +114,7 @@ const RESULT_SHARDS: usize = 32;
 /// calling thread; SipHash cost dominated the lookup. Not DoS-resistant
 /// by design (nothing external can choose an ID).
 #[derive(Default)]
-pub struct FxHasher {
+struct FxHasher {
     hash: u64,
 }
 
@@ -219,17 +139,16 @@ impl std::hash::Hasher for FxHasher {
     }
 }
 
-pub(crate) type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
 type ResultsMap = HashMap<u64, Arc<ResultCell>, FxBuildHasher>;
 
-/// Sharded fallback for ring collisions (see [`ResultsStore`]).
-struct OverflowResults {
+struct ResultsStore {
     shards: Vec<RwLock<ResultsMap>>,
 }
 
-impl OverflowResults {
-    fn new() -> OverflowResults {
-        OverflowResults {
+impl ResultsStore {
+    fn new() -> ResultsStore {
+        ResultsStore {
             shards: (0..RESULT_SHARDS)
                 .map(|_| RwLock::new(ResultsMap::default()))
                 .collect(),
@@ -253,317 +172,10 @@ impl OverflowResults {
     }
 }
 
-// ---------------------------------------------------------------------
-// Lock-free ring results store (fast path)
-// ---------------------------------------------------------------------
-//
-// IDs are monotonic from `FIRST_ID`, so slot index is a mask, not a
-// hash: `slot = (id - FIRST_ID) & (RING_SLOTS - 1)`. Claim is one CAS
-// (`EMPTY -> PENDING`); a pending poll is one atomic load returning
-// `[3]` with **no lock, no hashmap, no Arc clone**; completion is one
-// uncontended slot lock + one atomic store. If a wrapped slot is still
-// occupied (consumer never polled within `RING_SLOTS` results), claim
-// fails and the result falls back to the overflow map above — the ring
-// is an optimization, never a correctness dependency.
-
-const RING_SLOTS: usize = 65_536;
-const SLOT_EMPTY: u8 = 0;
-const SLOT_PENDING: u8 = 1;
-const SLOT_READY: u8 = 2;
-
-#[repr(align(64))]
-struct RingSlot {
-    id: AtomicU64,
-    state: AtomicU8,
-    _pad: [u8; 48],
-    data: Mutex<Option<StoredResult>>,
-}
-
-impl RingSlot {
-    fn new() -> RingSlot {
-        RingSlot {
-            id: AtomicU64::new(0),
-            state: AtomicU8::new(SLOT_EMPTY),
-            _pad: [0; 48],
-            data: Mutex::new(None),
-        }
-    }
-}
-
-/// Where a worker delivers its result: a ring slot (no map, no Arc
-/// cell) or, on ring-collision fallback, an overflow cell.
-enum ResultSink {
-    Ring { store: Arc<ResultsStore>, id: u64 },
-    Cell(Arc<ResultCell>),
-}
-
-impl ResultSink {
-    fn complete(&self, message: Vec<u8>) {
-        match self {
-            ResultSink::Ring { store, id } => store.complete(*id, message),
-            ResultSink::Cell(cell) => cell.complete(message),
-        }
-    }
-}
-
-struct ResultsStore {
-    slots: Box<[RingSlot]>,
-    overflow: OverflowResults,
-}
-
-impl ResultsStore {
-    fn new() -> Arc<ResultsStore> {
-        Arc::new(ResultsStore {
-            slots: (0..RING_SLOTS)
-                .map(|_| RingSlot::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            overflow: OverflowResults::new(),
-        })
-    }
-
-    fn slot_idx(id: u64) -> Option<usize> {
-        id.checked_sub(FIRST_ID)
-            .map(|d| (d as usize) & (RING_SLOTS - 1))
-    }
-
-    fn slot(&self, id: u64) -> Option<&RingSlot> {
-        Self::slot_idx(id).map(|i| &self.slots[i])
-    }
-
-    /// CAS-claim the ring slot for `id`. `ready` payloads are stored
-    /// already-ready; `None` payloads start pending.
-    fn claim(&self, id: u64, ready: Option<Vec<u8>>) -> Result<(), Option<Vec<u8>>> {
-        let Some(slot) = self.slot(id) else { return Err(ready) };
-        if slot
-            .state
-            .compare_exchange(SLOT_EMPTY, SLOT_PENDING, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(ready);
-        }
-        slot.id.store(id, Ordering::SeqCst);
-        let mut guard = crate::lock(&slot.data);
-        match ready {
-            Some(message) => {
-                *guard = Some(StoredResult {
-                    wait: false,
-                    message,
-                    offset: 0,
-                });
-                drop(guard);
-                slot.state.store(SLOT_READY, Ordering::SeqCst);
-            }
-            None => {
-                *guard = Some(StoredResult {
-                    wait: true,
-                    message: Vec::new(),
-                    offset: 0,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Reserve a pending slot for `id` and return its completion sink.
-    fn reserve_arc(self: &Arc<Self>, id: u64) -> ResultSink {
-        if self.claim(id, None).is_ok() {
-            ResultSink::Ring {
-                store: Arc::clone(self),
-                id,
-            }
-        } else {
-            let cell = ResultCell::pending();
-            self.overflow.insert(id, Arc::clone(&cell));
-            ResultSink::Cell(cell)
-        }
-    }
-
-    fn insert_ready(&self, id: u64, message: Vec<u8>) {
-        match self.claim(id, Some(message)) {
-            Ok(()) => {}
-            Err(Some(message)) => {
-                self.overflow.insert(id, ResultCell::ready(message));
-            }
-            Err(None) => {
-                self.overflow
-                    .insert(id, ResultCell::ready(Vec::new()));
-            }
-        }
-    }
-
-    fn complete(&self, id: u64, message: Vec<u8>) {
-        if let Some(slot) = self.slot(id) {
-            if slot.id.load(Ordering::SeqCst) == id {
-                *crate::lock(&slot.data) = Some(StoredResult {
-                    wait: false,
-                    message,
-                    offset: 0,
-                });
-                slot.state.store(SLOT_READY, Ordering::SeqCst);
-                return;
-            }
-        }
-        if let Some(cell) = self.overflow.lookup(id) {
-            cell.complete(message);
-        }
-    }
-
-    /// Poll `4:<id>` (single-part). Writes `[3]` / `[5]` / payload /
-    /// nothing (unknown id) to `out`. Returns true when the ring slot
-    /// owned the answer.
-    fn poll_single_write(&self, id: u64, limit: usize, out: &mut Output) {
-        if let Some(slot) = self.slot(id) {
-            if slot.id.load(Ordering::SeqCst) == id {
-                let state = slot.state.load(Ordering::SeqCst);
-                if state == SLOT_PENDING {
-                    out.push_slice(b"[3]");
-                    return;
-                }
-                if state == SLOT_READY {
-                    let mut guard = crate::lock(&slot.data);
-                    if slot.id.load(Ordering::SeqCst) == id {
-                        let Some(entry) = guard.as_mut() else {
-                            out.push_slice(b"[3]");
-                            return;
-                        };
-                        if entry.wait {
-                            out.push_slice(b"[3]");
-                            return;
-                        }
-                        if entry.message.len() - entry.offset > limit {
-                            out.push_slice(b"[5]");
-                            return;
-                        }
-                        let taken = guard.take().expect("entry checked present");
-                        slot.id.store(0, Ordering::SeqCst);
-                        slot.state.store(SLOT_EMPTY, Ordering::SeqCst);
-                        drop(guard);
-                        if taken.offset == 0 {
-                            out.push_slice(&taken.message);
-                        } else {
-                            out.push_slice(&taken.message[taken.offset..]);
-                        }
-                        return;
-                    }
-                }
-            }
-        }
-        // Overflow fallback (ring collision / id below FIRST_ID).
-        let Some(cell) = self.overflow.lookup(id) else {
-            return;
-        };
-        if !cell.ready.load(Ordering::Acquire) {
-            out.push_slice(b"[3]");
-            return;
-        }
-        let taken = {
-            let mut inner = crate::lock(&cell.inner);
-            let Some(entry) = inner.as_mut() else {
-                return;
-            };
-            if entry.wait {
-                out.push_slice(b"[3]");
-                return;
-            }
-            if entry.message.len() - entry.offset > limit {
-                out.push_slice(b"[5]");
-                return;
-            }
-            inner.take().expect("entry checked present above")
-        };
-        self.overflow.remove(id);
-        if taken.offset == 0 {
-            out.push_slice(&taken.message);
-        } else {
-            out.push_slice(&taken.message[taken.offset..]);
-        }
-    }
-
-    /// Poll `5:<id>` (multi-part chunk). Writes `[3]` / chunk / nothing.
-    fn poll_multi_write(&self, id: u64, limit: usize, out: &mut Output) {
-        if let Some(slot) = self.slot(id) {
-            if slot.id.load(Ordering::SeqCst) == id {
-                let state = slot.state.load(Ordering::SeqCst);
-                if state == SLOT_PENDING {
-                    out.push_slice(b"[3]");
-                    return;
-                }
-                if state == SLOT_READY {
-                    let mut guard = crate::lock(&slot.data);
-                    if slot.id.load(Ordering::SeqCst) == id {
-                        let Some(entry) = guard.as_mut() else {
-                            out.push_slice(b"[3]");
-                            return;
-                        };
-                        if entry.wait {
-                            out.push_slice(b"[3]");
-                            return;
-                        }
-                        if entry.offset >= entry.message.len() {
-                            *guard = None;
-                            slot.id.store(0, Ordering::SeqCst);
-                            slot.state.store(SLOT_EMPTY, Ordering::SeqCst);
-                            return;
-                        }
-                        let end = chunk_end(&entry.message, entry.offset, limit);
-                        out.push_slice(&entry.message[entry.offset..end]);
-                        entry.offset = end;
-                        if entry.offset >= entry.message.len() {
-                            *guard = None;
-                            slot.id.store(0, Ordering::SeqCst);
-                            slot.state.store(SLOT_EMPTY, Ordering::SeqCst);
-                        }
-                        return;
-                    }
-                }
-            }
-        }
-        let Some(cell) = self.overflow.lookup(id) else {
-            return;
-        };
-        if !cell.ready.load(Ordering::Acquire) {
-            out.push_slice(b"[3]");
-            return;
-        }
-        let mut inner = crate::lock(&cell.inner);
-        let Some(entry) = inner.as_mut() else {
-            return;
-        };
-        if entry.wait {
-            out.push_slice(b"[3]");
-            return;
-        }
-        if entry.offset >= entry.message.len() {
-            *inner = None;
-            drop(inner);
-            self.overflow.remove(id);
-            return;
-        }
-        let end = chunk_end(&entry.message, entry.offset, limit);
-        out.push_slice(&entry.message[entry.offset..end]);
-        entry.offset = end;
-        if entry.offset >= entry.message.len() {
-            *inner = None;
-            drop(inner);
-            self.overflow.remove(id);
-        }
-    }
-
-}
-
-pub(crate) type ProtocolMap = HashMap<String, Arc<dyn Protocol>, FxBuildHasher>;
-
 struct Shared {
-    /// Lock-free protocol lookup: `ArcSwap` load per call (one atomic
-    /// load + refcount bump, no RwLock on the hot path). Writes
-    /// (setup/reset only) clone-and-store a fresh map.
-    protocols: ArcSwap<ProtocolMap>,
+    protocols: RwLock<HashMap<String, Arc<dyn Protocol>>>,
     pools: RwLock<HashMap<String, Arc<DatabasePool>>>,
-    results: Arc<ResultsStore>,
-    /// Current job queue, swapped on RESET. Submit path is one atomic
-    /// load - no `Mutex<Workers>` gate per job.
-    workers_queue: ArcSwapOption<JobQueue>,
+    results: ResultsStore,
     counter: AtomicU64,
     stmt_cache_size: Arc<AtomicUsize>,
     custom_stmt_total: AtomicUsize,
@@ -575,104 +187,85 @@ struct Shared {
     log_dir: PathBuf,
 }
 
-impl Shared {
-    fn find_protocol(&self, name: &[u8]) -> Option<Arc<dyn Protocol>> {
-        if let Ok(key) = std::str::from_utf8(name) {
-            return self.protocols.load().get(key).cloned();
-        }
-        let key = String::from_utf8_lossy(name).into_owned();
-        self.protocols.load().get(&key).cloned()
-    }
-
-    fn protocol_taken(&self, name: &str) -> bool {
-        self.protocols.load().contains_key(name)
-    }
-
-    /// Install/replace a protocol (setup path only; clones the map).
-    fn install_protocol(&self, name: String, protocol: Arc<dyn Protocol>) {
-        let mut next = (*self.protocols.load_full()).clone();
-        next.insert(name, protocol);
-        self.protocols.store(Arc::new(next));
-    }
-
-    fn clear_protocols(&self) {
-        self.protocols.store(Arc::new(ProtocolMap::default()));
-    }
-}
-
 /// A queued unit of work. The protocol is resolved once at submit time
 /// (no per-job map lookup on the worker) and the result cell is carried
 /// so completion needs no results-map lock at all.
 struct Job {
     protocol: Arc<dyn Protocol>,
     data: Vec<u8>,
-    sink: Option<ResultSink>,
+    cell: Option<Arc<ResultCell>>,
 }
 
-/// Lock-free MPMC job queue: `crossbeam` SegQueue for the data plane
-/// (wait-free push/pop, no mutex around jobs), plus a condvar with a
-/// notify mutex purely for parking idle workers. Workers pop **one**
-/// job at a time - the old `JOB_BATCH = 8` hoarding let one worker
-/// serialize 8 tail jobs while siblings idled.
+/// MPMC job queue: one mutex + condvar, but workers drain in batches
+/// (`JOB_BATCH` jobs per lock acquisition) instead of serializing every
+/// single pop through a `Mutex<Receiver>` gate around a blocking recv.
+const JOB_BATCH: usize = 8;
+
 struct JobQueue {
-    queue: SegQueue<Job>,
-    notify_lock: Mutex<()>,
+    state: Mutex<JobQueueState>,
     cond: Condvar,
-    closed: AtomicBool,
+}
+
+struct JobQueueState {
+    queue: VecDeque<Job>,
+    closed: bool,
 }
 
 impl JobQueue {
     fn new() -> Arc<JobQueue> {
         Arc::new(JobQueue {
-            queue: SegQueue::new(),
-            notify_lock: Mutex::new(()),
+            state: Mutex::new(JobQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
             cond: Condvar::new(),
-            closed: AtomicBool::new(false),
         })
     }
 
     /// Returns false when the queue is closed (job dropped by caller).
     fn push(&self, job: Job) -> bool {
-        if self.closed.load(Ordering::SeqCst) {
-            return false;
+        {
+            let mut st = crate::lock(&self.state);
+            if st.closed {
+                return false;
+            }
+            st.queue.push_back(job);
         }
-        self.queue.push(job);
-        // Holding notify_lock while notifying closes the lost-wakeup
-        // race: a waiter re-checks the SegQueue while holding this
-        // lock before parking, so the push cannot slip between its
-        // empty-check and its wait.
-        let _guard = crate::lock(&self.notify_lock);
         self.cond.notify_one();
         true
     }
 
     fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let _guard = crate::lock(&self.notify_lock);
+        {
+            let mut st = crate::lock(&self.state);
+            st.closed = true;
+        }
         self.cond.notify_all();
     }
 
-    /// Pop one job, blocking while empty. Returns `None` when the
-    /// queue is closed and fully drained (worker exit signal). Queued
-    /// jobs are always drained before exit.
-    fn pop_blocking(&self) -> Option<Job> {
+    /// Move up to `JOB_BATCH` queued jobs into `out`. Returns false when
+    /// the queue is closed and fully drained (worker exit signal).
+    /// Queued jobs are always drained before exit, matching the old
+    /// mpsc channel-close semantics.
+    fn pop_batch(&self, out: &mut Vec<Job>) -> bool {
+        let mut st = crate::lock(&self.state);
         loop {
-            if let Some(job) = self.queue.pop() {
-                return Some(job);
+            if !st.queue.is_empty() {
+                let n = JOB_BATCH.min(st.queue.len());
+                out.extend(st.queue.drain(..n));
+                return true;
             }
-            if self.closed.load(Ordering::SeqCst) {
-                return self.queue.pop();
+            if st.closed {
+                return false;
             }
-            let guard = crate::lock(&self.notify_lock);
-            if let Some(job) = self.queue.pop() {
-                return Some(job);
-            }
-            if self.closed.load(Ordering::SeqCst) {
-                return self.queue.pop();
-            }
-            drop(self.cond.wait(guard).unwrap_or_else(|e| e.into_inner()));
+            st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
+}
+
+struct Workers {
+    queue: Option<Arc<JobQueue>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -685,9 +278,7 @@ pub struct Ext {
     info: ExtInfo,
     config: IniFile,
     shared: Arc<Shared>,
-    /// Worker join handles only (start/stop are setup-rate). The live
-    /// queue itself sits in `Shared::workers_queue` (ArcSwapOption).
-    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    workers: Mutex<Workers>,
     /// Logical CPUs workers/reaper pin to, round-robin. Empty = unpinned
     /// (disabled in config, or affinity unavailable on this platform).
     cpus: Vec<usize>,
@@ -777,7 +368,7 @@ impl Ext {
         // that still work — `shrink_to` clamps at the packet length).
         // An explicit user setting in the environment wins.
         if std::env::var_os("RUST_MYSQL_BUFFER_SIZE_CAP").is_none() {
-            std::env::set_var("RUST_MYSQL_BUFFER_SIZE_CAP", "4194304");
+            std::env::set_var("RUST_MYSQL_BUFFER_SIZE_CAP", "262144");
         }
         let logger_flush = ini.get_bool("Log", "Flush", true);
         let allow_reset = ini.get_bool("Main", "Allow Reset", false);
@@ -820,10 +411,9 @@ impl Ext {
         }
 
         let shared = Arc::new(Shared {
-            protocols: ArcSwap::new(Arc::new(ProtocolMap::default())),
+            protocols: RwLock::new(HashMap::new()),
             pools: RwLock::new(HashMap::new()),
             results: ResultsStore::new(),
-            workers_queue: ArcSwapOption::empty(),
             counter: AtomicU64::new(FIRST_ID),
             stmt_cache_size: Arc::new(AtomicUsize::new(64)),
             custom_stmt_total: AtomicUsize::new(0),
@@ -844,7 +434,10 @@ impl Ext {
             },
             config: ini,
             shared,
-            workers: Mutex::new(Vec::new()),
+            workers: Mutex::new(Workers {
+                queue: None,
+                handles: Vec::new(),
+            }),
             cpus,
             reaper: Mutex::new(None),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -892,16 +485,15 @@ impl Ext {
                 .expect("worker thread spawn");
             handles.push(handle);
         }
-        self.shared.workers_queue.store(Some(queue));
         let mut w = crate::lock(&self.workers);
-        *w = handles;
+        w.queue = Some(queue);
+        w.handles = handles;
     }
 
     fn stop_workers(&self) {
-        let queue = self.shared.workers_queue.swap(None);
-        let handles = {
+        let (queue, handles) = {
             let mut w = crate::lock(&self.workers);
-            std::mem::take(&mut *w)
+            (w.queue.take(), std::mem::take(&mut w.handles))
         };
         if let Some(q) = queue {
             q.close();
@@ -912,8 +504,11 @@ impl Ext {
     }
 
     fn queue(&self, job: Job) {
-        // One atomic ArcSwapOption load on the submit hot path.
-        if let Some(q) = self.shared.workers_queue.load_full() {
+        let queue = {
+            let w = crate::lock(&self.workers);
+            w.queue.clone()
+        };
+        if let Some(q) = queue {
             if !q.push(job) {
                 self.shared
                     .logger
@@ -956,8 +551,9 @@ impl Ext {
     /// + DB pools; lock state, results store, ID counter and uptime kept.
     fn reset(&self) {
         self.stop_workers();
-        crate::pool::bump_pool_epoch();
-        self.shared.clear_protocols();
+        {
+            crate::write(&self.shared.protocols).clear();
+        }
         {
             crate::write(&self.shared.pools).clear();
         }
@@ -974,11 +570,69 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn save_result(&self, message: Vec<u8>) -> u64 {
-        // Relaxed suffices: the atomic RMW guarantees unique IDs, and
-        // the ring claim below publishes the payload via SeqCst atomics.
+        // Relaxed suffices: the atomic RMW guarantees unique IDs, and the
+        // shard insert below publishes the cell via its RwLock.
         let id = self.shared.counter.fetch_add(1, Ordering::Relaxed);
-        self.shared.results.insert_ready(id, message);
+        self.shared.results.insert(id, ResultCell::ready(message));
         id
+    }
+
+    fn get_single(&self, id: u64, limit: usize) -> Vec<u8> {
+        // Clone the cell Arc under a brief shard read lock, then take
+        // the payload under the cell lock only; the common offset-0
+        // path moves the stored buffer with no copy at all. A second
+        // concurrent poll of the same id sees the taken (None) cell and
+        // returns empty, matching the old remove-then-absent outcome.
+        let Some(cell) = self.shared.results.lookup(id) else {
+            return Vec::new();
+        };
+        let taken = {
+            let mut inner = crate::lock(&cell.inner);
+            let Some(entry) = inner.as_mut() else {
+                return Vec::new();
+            };
+            if entry.wait {
+                return b"[3]".to_vec();
+            }
+            if entry.message.len() - entry.offset > limit {
+                return b"[5]".to_vec();
+            }
+            inner.take().expect("entry checked present above")
+        };
+        self.shared.results.remove(id);
+        if taken.offset == 0 {
+            taken.message
+        } else {
+            taken.message[taken.offset..].to_vec()
+        }
+    }
+
+    fn get_multi(&self, id: u64, limit: usize) -> Vec<u8> {
+        let Some(cell) = self.shared.results.lookup(id) else {
+            return Vec::new();
+        };
+        let mut inner = crate::lock(&cell.inner);
+        let Some(entry) = inner.as_mut() else {
+            return Vec::new();
+        };
+        if entry.wait {
+            return b"[3]".to_vec();
+        }
+        if entry.offset >= entry.message.len() {
+            *inner = None;
+            drop(inner);
+            self.shared.results.remove(id);
+            return Vec::new();
+        }
+        let end = chunk_end(&entry.message, entry.offset, limit);
+        let chunk = entry.message[entry.offset..end].to_vec();
+        entry.offset = end;
+        if entry.offset >= entry.message.len() {
+            *inner = None;
+            drop(inner);
+            self.shared.results.remove(id);
+        }
+        chunk
     }
 
     // ------------------------------------------------------------------
@@ -986,7 +640,13 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn find_protocol(&self, name: &[u8]) -> Option<Arc<dyn Protocol>> {
-        self.shared.find_protocol(name)
+        // Borrowed lookup on the valid-UTF-8 fast path (protocol names are
+        // ASCII); lossy key only for invalid bytes, as before.
+        if let Ok(key) = std::str::from_utf8(name) {
+            return crate::read(&self.shared.protocols).get(key).cloned();
+        }
+        let key = String::from_utf8_lossy(name).into_owned();
+        crate::read(&self.shared.protocols).get(&key).cloned()
     }
 
     /// Split `0:<proto>:<data>` / `1:` / `2:` at the second colon (index ≥ 2).
@@ -1005,25 +665,23 @@ impl Ext {
         Some((&input[2..pos], &input[pos + 1..]))
     }
 
-    fn sync_call_write(&self, input: &[u8], limit: usize, out: &mut Output) {
+    fn sync_call(&self, input: &[u8], limit: usize) -> Vec<u8> {
         let Some((name, data)) = Self::split_protocol(input) else {
             self.logger().info(&format!(
                 "extDB3: Invalid Format: {}",
                 String::from_utf8_lossy(input)
             ));
-            out.push_slice(b"[0,\"Error Invalid Format\"]");
-            return;
+            return b"[0,\"Error Invalid Format\"]".to_vec();
         };
         let Some(protocol) = self.find_protocol(name) else {
-            out.push_slice(b"[0,\"Error Unknown Protocol\"]");
-            return;
+            return b"[0,\"Error Unknown Protocol\"]".to_vec();
         };
         let result = call_catching(&protocol, data, false);
         if result.len() <= limit {
-            out.push_slice(&result);
+            result
         } else {
             let id = self.save_result(result);
-            out.push_id_reply(id);
+            format!("[2,\"{id}\"]").into_bytes()
         }
     }
 
@@ -1044,18 +702,17 @@ impl Ext {
         self.queue(Job {
             protocol,
             data: data.to_vec(),
-            sink: None,
+            cell: None,
         });
     }
 
-    fn async_save_call_write(&self, input: &[u8], out: &mut Output) {
+    fn async_save_call(&self, input: &[u8]) -> Vec<u8> {
         let Some((name, data)) = Self::split_protocol(input) else {
             self.logger().info(&format!(
                 "extDB3: Error Invalid Format: {}",
                 String::from_utf8_lossy(input)
             ));
-            out.push_slice(b"[0,\"Error Invalid Format\"]");
-            return;
+            return b"[0,\"Error Invalid Format\"]".to_vec();
         };
         let Some(protocol) = self.find_protocol(name) else {
             self.logger().info(&format!(
@@ -1063,17 +720,17 @@ impl Ext {
                 String::from_utf8_lossy(name),
                 String::from_utf8_lossy(input)
             ));
-            out.push_slice(b"[0,\"Error Unknown Protocol\"]");
-            return;
+            return b"[0,\"Error Unknown Protocol\"]".to_vec();
         };
         let id = self.shared.counter.fetch_add(1, Ordering::Relaxed);
-        let sink = self.shared.results.reserve_arc(id);
+        let cell = ResultCell::pending();
+        self.shared.results.insert(id, cell.clone());
         self.queue(Job {
             protocol,
             data: data.to_vec(),
-            sink: Some(sink),
+            cell: Some(cell),
         });
-        out.push_id_reply(id);
+        format!("[2,\"{id}\"]").into_bytes()
     }
 
     // ------------------------------------------------------------------
@@ -1139,11 +796,14 @@ impl Ext {
         protocol_name: &str,
         init_data: &str,
     ) -> Vec<u8> {
-        if self.shared.protocol_taken(protocol_name) {
-            self.logger().info(&format!(
-                "extDB3: Error Protocol Name Already Taken: {protocol_name}"
-            ));
-            return b"[0,\"Error Protocol Name Already Taken\"]".to_vec();
+        {
+            let protocols = crate::read(&self.shared.protocols);
+            if protocols.contains_key(protocol_name) {
+                self.logger().info(&format!(
+                    "extDB3: Error Protocol Name Already Taken: {protocol_name}"
+                ));
+                return b"[0,\"Error Protocol Name Already Taken\"]".to_vec();
+            }
         }
         let built: Result<Arc<dyn Protocol>, AddProtoError> = match database_id {
             None => {
@@ -1179,8 +839,7 @@ impl Ext {
         };
         match built {
             Ok(p) => {
-                self.shared
-                    .install_protocol(protocol_name.to_string(), p);
+                crate::write(&self.shared.protocols).insert(protocol_name.to_string(), p);
                 b"[1]".to_vec()
             }
             Err(AddProtoError::Unknown) => {
@@ -1447,44 +1106,29 @@ impl Ext {
     /// Dispatch one wire input. `limit` is the effective payload capacity
     /// (`outputSize - 1`, as the original decremented once in `main.cpp`).
     pub fn call(&self, input: &[u8], limit: usize) -> Vec<u8> {
-        let mut v = Vec::with_capacity(256);
-        self.call_into(input, limit, &mut Output::Vec(&mut v));
-        v
-    }
-
-    /// Dispatch writing straight into `out` (the FFI sink writes into
-    /// Arma's buffer with no intermediate allocation).
-    pub fn call_into(&self, input: &[u8], limit: usize, out: &mut Output) {
         if input.len() <= 2 {
             self.logger().info(&format!(
                 "extDB3: Invalid Message: {}",
                 String::from_utf8_lossy(input)
             ));
-            out.push_slice(b"[0,\"Error Invalid Message\"]");
-            return;
+            return b"[0,\"Error Invalid Message\"]".to_vec();
         }
         match input[0] {
-            b'1' => self.oneway_call(input),
-            b'2' => self.async_save_call_write(input, out),
-            b'4' => self
-                .shared
-                .results
-                .poll_single_write(parse_id(&input[2..]), limit, out),
-            b'5' => self
-                .shared
-                .results
-                .poll_multi_write(parse_id(&input[2..]), limit, out),
-            b'0' => self.sync_call_write(input, limit, out),
-            b'9' => {
-                let bytes = self.system_call(input, limit);
-                out.push_slice(&bytes);
+            b'1' => {
+                self.oneway_call(input);
+                Vec::new()
             }
+            b'2' => self.async_save_call(input),
+            b'4' => self.get_single(parse_id(&input[2..]), limit),
+            b'5' => self.get_multi(parse_id(&input[2..]), limit),
+            b'0' => self.sync_call(input, limit),
+            b'9' => self.system_call(input, limit),
             _ => {
                 self.logger().info(&format!(
                     "extDB3: Error Invalid Message: {}",
                     String::from_utf8_lossy(input)
                 ));
-                out.push_slice(b"[0,\"Error Invalid Message\"]");
+                b"[0,\"Error Invalid Message\"]".to_vec()
             }
         }
     }
@@ -1509,11 +1153,17 @@ fn pin_self(cpu: Option<usize>, logger: &Logger, role: &str) {
 
 fn worker_loop(queue: Arc<JobQueue>, logger: Arc<Logger>, cpu: Option<usize>) {
     pin_self(cpu, &logger, "worker");
-    // One job at a time: no batch hoarding/starvation at window tails.
-    while let Some(job) = queue.pop_blocking() {
-        let result = call_catching(&job.protocol, &job.data, true);
-        if let Some(sink) = &job.sink {
-            sink.complete(result);
+    let mut batch: Vec<Job> = Vec::with_capacity(JOB_BATCH);
+    loop {
+        batch.clear();
+        if !queue.pop_batch(&mut batch) {
+            return; // queue closed and drained: shutdown
+        }
+        for job in batch.drain(..) {
+            let result = call_catching(&job.protocol, &job.data, true);
+            if let Some(cell) = &job.cell {
+                cell.complete(result);
+            }
         }
     }
 }
@@ -1530,26 +1180,6 @@ fn call_catching(protocol: &Arc<dyn Protocol>, data: &[u8], async_: bool) -> Vec
 /// `strtoul(..., base 0)` semantics, subset: leading whitespace/sign,
 /// `0x` hex, leading-`0` octal, else decimal prefix. No digits → 0.
 fn parse_id(bytes: &[u8]) -> u64 {
-    // Fast path (the overwhelmingly common `4:<decimal>` / `5:<decimal>`
-    // poll): plain ASCII decimal, no leading zero (octal), no sign /
-    // whitespace / hex. Tight wrapping fold, one pass, no `to_digit`.
-    if !bytes.is_empty()
-        && bytes[0] != b'0'
-        && matches!(bytes[0], b'1'..=b'9')
-        && bytes.iter().all(|b| b.is_ascii_digit())
-    {
-        let mut value: u64 = 0;
-        for &b in bytes {
-            value = value
-                .wrapping_mul(10)
-                .wrapping_add((b - b'0') as u64);
-        }
-        return value;
-    }
-    parse_id_slow(bytes)
-}
-
-fn parse_id_slow(bytes: &[u8]) -> u64 {
     let mut i = 0usize;
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
         i += 1;
@@ -1651,16 +1281,15 @@ fn resolve_threads(ini: &IniFile, logger: &Logger) -> usize {
     }
 }
 
-/// Auto worker count. Workers block on the MySQL socket for most of
-/// each query's life (LAN RTT dominates CPU), so 1 worker/CPU hard-caps
-/// throughput at `logical_cpus / RTT` (~184k qps ceiling at 16 conns x
-/// 87 us). With the contention taxes removed (mimalloc, TLS-sticky
-/// connections, lock-free dispatch), oversubscribe deliberately:
-/// 4x logical CPUs (64 workers/connections on a 16-thread host,
-/// clamped to [8, 128]). Connections are created lazily per worker, so
-/// idle workers cost a thread stack, not a socket, until first use.
 fn auto_threads(logical_cpus: usize) -> usize {
-    (logical_cpus * 4).clamp(8, 128)
+    // One worker per logical CPU (min 2). Workers are mostly blocked on
+    // the MySQL socket, so this already allows a full set of in-flight
+    // queries; the previous 2×logical default (32 on a 16-thread host)
+    // measured no faster than 1×logical on the bench host (README perf
+    // notes, round 1: 16 vs 32 workers) while doubling the per-database
+    // pooled-connection cap. Oversubscription is still available via an
+    // explicit Thread/Threads value.
+    logical_cpus.max(2)
 }
 
 fn make_main_logger(base_path: &Path, flush: Option<bool>) -> (Arc<Logger>, PathBuf) {
@@ -1692,7 +1321,7 @@ mod tests {
     fn make_ext(tag: &str, extra_main: &str) -> Ext {
         let base = temp_base(tag);
         let ini_text = format!(
-            "[Main]\nVersion = 1\nThreads = 2\n{extra_main}\n[Log]\nFlush = true\n[Database]\nIP = 127.0.0.1\nPort = 1\nUsername = u\nPassword = p\nDatabase = d\n"
+            "[Main]\nVersion = 1\n{extra_main}\n[Log]\nFlush = true\n[Database]\nIP = 127.0.0.1\nPort = 1\nUsername = u\nPassword = p\nDatabase = d\n"
         );
         let ini = IniFile::parse(&ini_text).unwrap();
         Ext::from_parts(ini, base, None)
@@ -1710,7 +1339,10 @@ mod tests {
 
     fn register_echo(ext: &Ext, name: &str) {
         ext.shared
-            .install_protocol(name.to_string(), Arc::new(EchoProtocol));
+            .protocols
+            .write()
+            .unwrap()
+            .insert(name.to_string(), Arc::new(EchoProtocol));
     }
 
     #[test]
@@ -1961,8 +1593,8 @@ mod tests {
             .unwrap_or(1);
         assert_eq!(
             auto,
-            (logical * 4).clamp(8, 128),
-            "auto = 4 workers per logical CPU clamped [8,128], got {auto}"
+            logical.max(2),
+            "auto = 1 worker per logical CPU (min 2), got {auto}"
         );
         let ini = IniFile::parse("[Main]\nVersion = 1\nThread = 4\n").unwrap();
         assert_eq!(resolve_threads(&ini, &logger), 4);

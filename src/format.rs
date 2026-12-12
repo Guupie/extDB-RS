@@ -824,12 +824,6 @@ pub(crate) fn append_custom_cell(
             Ok(())
         }
         CellRef::Text(b) => {
-            // Fast path: no output option set (the common column) —
-            // skip the whole transform flag cascade per cell.
-            if *opt == SqlOption::default() {
-                out.extend_from_slice(b);
-                return Ok(());
-            }
             let transformed = transform_output_cow(Cow::Borrowed(b), opt, strip_chars, strip_mode)?;
             out.extend_from_slice(&transformed);
             Ok(())
@@ -837,10 +831,6 @@ pub(crate) fn append_custom_cell(
         numeric @ (CellRef::Int(_) | CellRef::UInt(_) | CellRef::Float(_) | CellRef::Double(_)) => {
             scratch.clear();
             push_numeric(scratch, &numeric);
-            if *opt == SqlOption::default() {
-                out.extend_from_slice(scratch);
-                return Ok(());
-            }
             let transformed =
                 transform_output_cow(Cow::Borrowed(scratch), opt, strip_chars, strip_mode)?;
             out.extend_from_slice(&transformed);

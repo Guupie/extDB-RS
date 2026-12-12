@@ -5,9 +5,7 @@
 //! Thin wrapper over the pure-Rust `mysql` crate.
 //!
 //! Milestone-0 spike findings (mysql 28.0.4):
-//! - Features `minimal-rust`, `client_ed25519` resolve. The global
-//!   `buffer-pool` packet pool is deliberately disabled (one atomic
-//!   queue bouncing between all workers per packet; see `Cargo.toml`).
+//! - Features `minimal-rust`, `buffer-pool`, `client_ed25519` all resolve.
 //! - There is no `get_server_public_key` builder in this version; the
 //!   `server_key_path` docs state the default (`None`) retains automatic
 //!   server RSA key retrieval, i.e. `caching_sha2_password` full auth over
@@ -126,10 +124,8 @@ pub fn connect(cfg: &DbConfig, stmt_cache_size: usize) -> Result<Conn, DbError> 
 /// Shared result-streaming loop for text and prepared execution: every row
 /// of every result set (multi-result merge, as the original's
 /// `mysql_next_result` loop) is handed to `on_row` as a borrowed `&Row`
-/// (column types are read straight from `row.columns_ref()` — zero
-/// per-result-set allocation; previously a fresh `Vec<ColumnType>` was
-/// collected for every result set). Returns the last insert id seen
-/// (0 if none).
+/// plus the result set's columns — no per-row `Vec<Value>` clone. Returns
+/// the last insert id seen (0 if none).
 fn drain_results<'c, 't, 'tc, T, F>(
     qr: &mut QueryResult<'c, 't, 'tc, T>,
     kind: DbErrorKind,
@@ -137,16 +133,25 @@ fn drain_results<'c, 't, 'tc, T, F>(
 ) -> Result<u64, DbError>
 where
     T: mysql::prelude::Protocol,
-    F: FnMut(&Row) -> Result<(), DbError>,
+    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
 {
     let mut insert_id: u64 = 0;
     while let Some(mut set) = qr.iter() {
         if let Some(id) = set.last_insert_id() {
             insert_id = id;
         }
+        // One small `Vec<ColumnType>` per result set (the `SetColumns`
+        // wrapper does not expose its inner `Arc` for borrowing across
+        // row iteration); rows themselves are passed by reference.
+        let cols: Vec<ColumnType> = set
+            .columns()
+            .as_ref()
+            .iter()
+            .map(|c| c.column_type())
+            .collect();
         for row_res in set.by_ref() {
             let row = row_res.map_err(|e| DbError::from_mysql(kind, e))?;
-            on_row(&row)?;
+            on_row(&cols, &row)?;
         }
     }
     Ok(insert_id)
@@ -156,7 +161,7 @@ where
 /// Returns the last insert id seen (0 if none).
 pub fn text_query<F>(conn: &mut Conn, sql: &str, mut on_row: F) -> Result<u64, DbError>
 where
-    F: FnMut(&Row) -> Result<(), DbError>,
+    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
 {
     use mysql::prelude::Queryable;
     let mut qr = conn
@@ -175,7 +180,7 @@ pub fn prep_execute<F>(
     mut on_row: F,
 ) -> Result<u64, DbError>
 where
-    F: FnMut(&Row) -> Result<(), DbError>,
+    F: FnMut(&[ColumnType], &Row) -> Result<(), DbError>,
 {
     use mysql::prelude::Queryable;
     let stmt = conn

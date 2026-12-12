@@ -72,20 +72,16 @@ impl Protocol for SqlProtocol {
             Ok(c) => c,
             Err(e) => return e.error_string().to_vec(),
         };
-        // Pre-sized: a 4-byte `to_vec()` buffer reallocates ~6x per
-        // query as rows stream in. 4 KiB covers the common result.
-        let mut out: Vec<u8> = Vec::with_capacity(4096);
-        out.extend_from_slice(b"[1,[");
+        let mut out: Vec<u8> = b"[1,[".to_vec();
         let string_mode = self.string_mode;
         let null_obj = self.null_obj;
         // Timed only when slow logging is opted in (checkout excluded).
         let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
         let result = {
             let mut writer = RowWriter::new(&mut out);
-            db::text_query(checkout.conn(), sql, |row| {
+            db::text_query(checkout.conn(), sql, |cols, row| {
                 writer.begin_row();
-                for (i, coldef) in row.columns_ref().iter().enumerate().take(row.len()) {
-                    let col = coldef.column_type();
+                for (i, &col) in cols.iter().enumerate().take(row.len()) {
                     let value = row.as_ref(i).unwrap_or(&db::NULL_VALUE);
                     writer
                         .field_with(|out| append_sql_cell(out, col, value, string_mode, null_obj));

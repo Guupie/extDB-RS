@@ -25,7 +25,6 @@ use crate::format::{
     append_custom_cell, transform_input, InputValue, RowWriter, SqlOption, TransformError,
 };
 use crate::pool::{Checkout, DatabasePool};
-use crate::ext::FxBuildHasher;
 use crate::slowlog::SlowQueryLog;
 use crate::sqfparser;
 use std::borrow::Cow;
@@ -56,14 +55,14 @@ pub struct Call {
 
 pub struct SqlCustomProtocol {
     pool: Arc<DatabasePool>,
-    calls: HashMap<String, Call, FxBuildHasher>,
+    calls: HashMap<String, Call>,
     /// Opt-in slow-query tracker (`[Log] Slow Query Log`); `None` = off,
     /// and statements are not timed at all.
     slow_log: Option<Arc<SlowQueryLog>>,
 }
 
 pub struct LoadedCustom {
-    pub calls: HashMap<String, Call, FxBuildHasher>,
+    pub calls: HashMap<String, Call>,
     /// Total prepared statements (drives the per-connection stmt cache size).
     pub prepared_count: usize,
 }
@@ -174,7 +173,7 @@ pub fn load_config(ini: &IniFile) -> Option<LoadedCustom> {
     }
 
     let section_names = ini.section_names();
-    let mut calls: HashMap<String, Call, FxBuildHasher> = HashMap::default();
+    let mut calls: HashMap<String, Call> = HashMap::new();
     let mut prepared_count = 0usize;
 
     for section in &section_names {
@@ -344,7 +343,7 @@ impl SqlCustomProtocol {
         self
     }
 
-    pub fn prepared_count(calls: &HashMap<String, Call, FxBuildHasher>) -> usize {
+    pub fn prepared_count(calls: &HashMap<String, Call>) -> usize {
         calls
             .values()
             .filter(|c| c.prepared)
@@ -465,8 +464,7 @@ impl SqlCustomProtocol {
         tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
     ) -> Result<Vec<u8>, AttemptError> {
-        let mut out: Vec<u8> = Vec::with_capacity(4096);
-        out.extend_from_slice(b"[1,[");
+        let mut out: Vec<u8> = b"[1,[".to_vec();
         let mut insert_id: u64 = 0;
         let mut scratch: Vec<u8> = Vec::new();
         {
@@ -491,9 +489,10 @@ impl SqlCustomProtocol {
                 // excluded); the label uses the ini template, never the
                 // substituted values.
                 let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
-                let result = db::text_query(checkout.conn(), &sql, |row| {
+                let result = db::text_query(checkout.conn(), &sql, |cols, row| {
                     format_row(
                         &mut writer,
+                        cols,
                         row,
                         &stmt.output_options,
                         call,
@@ -527,8 +526,7 @@ impl SqlCustomProtocol {
         tokens: &[Cow<'_, [u8]>],
         checkout: &mut Checkout,
     ) -> Result<Vec<u8>, AttemptError> {
-        let mut out: Vec<u8> = Vec::with_capacity(4096);
-        out.extend_from_slice(b"[1,[");
+        let mut out: Vec<u8> = b"[1,[".to_vec();
         let mut insert_id: u64 = 0;
         let mut scratch: Vec<u8> = Vec::new();
         {
@@ -547,9 +545,10 @@ impl SqlCustomProtocol {
                 }
                 // See run_text_attempt: DB execution only, template label.
                 let slow_start = self.slow_log.as_ref().map(|_| Instant::now());
-                let result = db::prep_execute(checkout.conn(), &stmt.sql, params, |row| {
+                let result = db::prep_execute(checkout.conn(), &stmt.sql, params, |cols, row| {
                     format_row(
                         &mut writer,
+                        cols,
                         row,
                         &stmt.output_options,
                         call,
@@ -579,14 +578,14 @@ impl SqlCustomProtocol {
 
 fn format_row(
     writer: &mut RowWriter<'_>,
+    cols: &[crate::db::ColumnType],
     row: &mysql::Row,
     output_options: &[SqlOption],
     call: &Call,
     scratch: &mut Vec<u8>,
 ) -> Result<(), DbError> {
     writer.begin_row();
-    for (i, coldef) in row.columns_ref().iter().enumerate().take(row.len()) {
-        let col = coldef.column_type();
+    for (i, &col) in cols.iter().enumerate().take(row.len()) {
         let opt = output_options.get(i).copied().unwrap_or_default();
         let value = row.as_ref(i).unwrap_or(&db::NULL_VALUE);
         let mut cell_result: Result<(), DbError> = Ok(());
@@ -639,33 +638,6 @@ fn finish_result(mut out: Vec<u8>, call: &Call, insert_id: u64) -> Vec<u8> {
     out
 }
 
-/// Token list with a stack fast path: colon-mode calls rarely exceed
-/// a handful of inputs, so the common case never touches the heap.
-enum Tokens<'a> {
-    Stack {
-        buf: [Cow<'a, [u8]>; 24],
-        len: usize,
-    },
-    Heap(Vec<Cow<'a, [u8]>>),
-}
-
-impl<'a> Tokens<'a> {
-    fn as_slice(&self) -> &[Cow<'a, [u8]>] {
-        match self {
-            Tokens::Stack { buf, len } => &buf[..*len],
-            Tokens::Heap(v) => v.as_slice(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
 impl Protocol for SqlCustomProtocol {
     fn call(&self, input: &[u8], async_: bool) -> Vec<u8> {
         let found = input.iter().position(|b| *b == b':');
@@ -687,42 +659,17 @@ impl Protocol for SqlCustomProtocol {
         // Colon mode borrows token slices from `input` (zero-copy); SQF
         // parser mode owns its decoded tokens. Transforms copy only when
         // a conversion actually changes the bytes.
-        let tokens: Tokens<'_> = if call.input_sqf_parser {
+        let tokens: Vec<Cow<'_, [u8]>> = if call.input_sqf_parser {
             let mut toks: Vec<Cow<'_, [u8]>> = vec![Cow::Borrowed(callname_bytes)];
             if let Some(i) = found {
                 let mut owned: Vec<Vec<u8>> = Vec::new();
                 sqfparser::parse(&input[i + 1..], &mut owned);
                 toks.extend(owned.into_iter().map(Cow::Owned));
             }
-            Tokens::Heap(toks)
+            toks
         } else {
-            // Stack-collect borrowed slices; spill to heap past 24.
-            let mut buf: [Cow<'_, [u8]>; 24] =
-                std::array::from_fn(|_| Cow::Borrowed(&[][..]));
-            let mut len = 0usize;
-            let mut heap: Option<Vec<Cow<'_, [u8]>>> = None;
-            for tok in input.split(|b| *b == b':') {
-                if let Some(h) = heap.as_mut() {
-                    h.push(Cow::Borrowed(tok));
-                } else if len < buf.len() {
-                    buf[len] = Cow::Borrowed(tok);
-                    len += 1;
-                } else {
-                    let mut h: Vec<Cow<'_, [u8]>> = Vec::with_capacity(48);
-                    h.extend(
-                        buf.iter_mut()
-                            .map(|c| std::mem::replace(c, Cow::Borrowed(&[][..]))),
-                    );
-                    h.push(Cow::Borrowed(tok));
-                    heap = Some(h);
-                }
-            }
-            match heap {
-                Some(h) => Tokens::Heap(h),
-                None => Tokens::Stack { buf, len },
-            }
+            input.split(|b| *b == b':').map(Cow::Borrowed).collect()
         };
-        let tokens_slice = tokens.as_slice();
 
         if tokens.is_empty() || (tokens.len() - 1) as i32 != call.highest_input_value {
             return b"[0,\"Error extDB3Exception Exception\"]".to_vec();
@@ -736,9 +683,9 @@ impl Protocol for SqlCustomProtocol {
                 Err(e) => return e.error_string().to_vec(),
             };
             let outcome = if call.prepared {
-                self.run_prepared_attempt(&call_name, call, tokens_slice, &mut checkout)
+                self.run_prepared_attempt(&call_name, call, &tokens, &mut checkout)
             } else {
-                self.run_text_attempt(&call_name, call, tokens_slice, &mut checkout)
+                self.run_text_attempt(&call_name, call, &tokens, &mut checkout)
             };
             // Checkout drops here: returns conn unless marked bad.
             match outcome {
