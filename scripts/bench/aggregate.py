@@ -12,8 +12,7 @@ import re
 import statistics
 import sys
 
-ORDER = ["old-1", "old-6", "old-auto", "old-32",
-         "new-1", "new-6", "new-16", "new-auto"]
+ORDER = ["old-auto", "new-auto-off", "new-auto-on"]
 
 
 def read_text(path):

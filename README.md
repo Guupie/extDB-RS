@@ -76,10 +76,12 @@ No new keys are required; the shipped template works as-is.
   to logical CPUs so they don't migrate ("flap") between cores and lose
   cache warmth; with the default workers that's one worker per logical
   CPU. **Default `false`** (placement left to the OS scheduler):
-  interleaved A/B measurement on the bench host showed pinning cost
-  ~25–30% async throughput — a woken worker must wait for its pinned
-  CPU (at the 32-worker bench config, two workers shared each CPU).
-  Set `true` to pin anyway.
+  interleaved A/B measurements on the bench host showed pinning cost
+  throughput at both the old 32-worker config and the current
+  16-worker auto (round 3 below: −24% async `SELECT 1`, −11% table
+  rows) — a woken worker must wait for its pinned CPU instead of
+  running wherever the scheduler finds a free one. Set `true` to pin
+  anyway.
   Windows uses processor-group affinity (correct beyond 64 logical
   processors), Linux uses `sched_setaffinity` over the CPUs the process
   is allowed on; other platforms just log "unpinned" and carry on. The
@@ -269,9 +271,9 @@ Reading the results:
 Isolated A/B pairs (median of 3, variants interleaved rep-by-rep so
 server-state drift hits both sides equally):
 
-- **Affinity off vs on** (32 workers): async `SELECT 1` 91,343 → 120,978
-  qps (+32%); table rows 97,300 → 116,084 (+19%). At 16 workers:
-  90,516 → 114,342 (+26%). Pinning is now opt-in (`Thread Affinity`
+- **Affinity on → off** (32 workers): async `SELECT 1` 91,343 → 120,978
+  qps (+32% from unpinning); table rows 97,300 → 116,084 (+19%). At 16
+  workers: 90,516 → 114,342 (+26%). Pinning is opt-in (`Thread Affinity`
   defaults off).
 - **Packet buffers 64 KiB → 8 KiB** (32 workers, affinity off):
   throughput unchanged (106,685 → 106,828 qps `SELECT 1`), peak
@@ -303,6 +305,34 @@ FxHash-style hasher for the sharded results store (poll path).
 Absolute qps moved around between sessions when the LAN MySQL host
 was loaded (both DLLs together); within-session interleaved deltas
 above are the reliable signal.
+
+#### Round 3 (same day, 16 logical workers only)
+
+Re-bench with **no explicit counts and no 32-worker configs**:
+`Thread(s)=0` (auto) for both DLLs — 16 workers log-verified in every
+run on the 9800X3D — with the new DLL run under explicit
+`Thread Affinity = false` vs `true`. Median of 10 interleaved reps
+(two sessions × 5 reps, config order reversed on even reps, zero
+errors in all 30 runs):
+
+| DLL | Workers | SYNC `SELECT 1` | ASYNC `SELECT 1` | ASYNC table rows | Peak private |
+| --- | --- | --- | --- | --- | --- |
+| old | auto (16) | 9,878 | 131,770 | 9,943 | 8.6 MiB |
+| new, affinity off | auto (16) | 11,679 | 117,382 | 92,778 | 3.4 MiB |
+| new, affinity on | auto (16) | 12,098 | 89,058 | 82,490 | 3.5 MiB |
+
+At matched 16 workers: sync +18% vs old, async `SELECT 1` within ~11%
+of old, table rows 9.3× old, peak private 3.4 vs 8.6 MiB.
+
+**Pinning does not help at 16 workers** — the candidate default
+(`Thread Affinity = true`) was therefore rejected and the default
+stays off: pinned vs unpinned is −24% on async `SELECT 1` and −11% on
+table rows (median of 10). Per-rep, pinned was slower on `SELECT 1`
+in 10/10 reps with non-overlapping ranges (pinned max 99,738 qps <
+unpinned min 114,887 qps) and on table rows in 9/10 reps. Sync is
+unaffected either way (+3.6% median, noise — the calling thread is
+never pinned). This also settles the round-2 bullet above: the lower
+left-hand figure was the pinned one.
 
 These numbers reflect two fixes made after the first measurement
 round, when extDB-RS plateaued at ~22k qps on `SELECT 1` with
