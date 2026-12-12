@@ -20,7 +20,7 @@ use std::{
     marker::PhantomData,
     mem,
     str::FromStr,
-    sync::{Arc, LazyLock},
+    sync::LazyLock, // extDB-RS patch: `Arc` import dropped (no longer used)
 };
 
 use crate::{
@@ -130,6 +130,9 @@ struct ColumnMeta<'a> {
 }
 
 impl ColumnMeta<'_> {
+    // extDB-RS patch: retained for API completeness; `Column::deserialize`
+    // no longer calls it (see the note there).
+    #[allow(dead_code)]
     pub fn into_owned(self) -> ColumnMeta<'static> {
         ColumnMeta {
             schema: self.schema.into_owned(),
@@ -224,7 +227,10 @@ impl MySerialize for ColumnMeta<'_> {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct Column {
     catalog: ColumnDefinitionCatalog,
-    meta: Arc<ColumnMeta<'static>>,
+    // extDB-RS patch: inline (was `Arc<ColumnMeta<'static>>`) — see the
+    // deserialize note below. Removes one heap allocation and an atomic
+    // refcount per column definition.
+    meta: ColumnMeta<'static>,
     fixed_length_fields_len: FixedLengthFieldsLen,
     column_length: RawInt<LeU32>,
     character_set: RawInt<LeU16>,
@@ -241,7 +247,15 @@ impl<'de> MyDeserialize<'de> for Column {
 
     fn deserialize((): Self::Ctx, buf: &mut ParseBuf<'de>) -> io::Result<Self> {
         let catalog = buf.parse(())?;
-        let meta = Arc::new(buf.parse::<ColumnMeta<'_>>(())?.into_owned());
+        // extDB-RS patch: parse (bounds-check + advance) but DISCARD the
+        // five lenenc strings instead of copying them into owned storage.
+        // Upstream's `into_owned()` performed up to 5 heap copies per
+        // column per query (text queries and binary executes both
+        // re-send column definitions), yet extDB-RS only ever reads
+        // `column_type`/`flags` from a `Column`. Stored names therefore
+        // read as empty; `Column::with_*` can still set them explicitly.
+        let _discarded_meta = buf.parse::<ColumnMeta<'_>>(())?;
+        let meta = ColumnMeta::default();
         let mut buf: ParseBuf<'_> = buf.parse(13)?;
 
         Ok(Column {
@@ -288,27 +302,27 @@ impl Column {
     }
 
     pub fn with_schema(mut self, schema: &[u8]) -> Self {
-        Arc::make_mut(&mut self.meta).schema = RawBytes::new(schema).into_owned();
+        self.meta.schema = RawBytes::new(schema).into_owned();
         self
     }
 
     pub fn with_table(mut self, table: &[u8]) -> Self {
-        Arc::make_mut(&mut self.meta).table = RawBytes::new(table).into_owned();
+        self.meta.table = RawBytes::new(table).into_owned();
         self
     }
 
     pub fn with_org_table(mut self, org_table: &[u8]) -> Self {
-        Arc::make_mut(&mut self.meta).org_table = RawBytes::new(org_table).into_owned();
+        self.meta.org_table = RawBytes::new(org_table).into_owned();
         self
     }
 
     pub fn with_name(mut self, name: &[u8]) -> Self {
-        Arc::make_mut(&mut self.meta).name = RawBytes::new(name).into_owned();
+        self.meta.name = RawBytes::new(name).into_owned();
         self
     }
 
     pub fn with_org_name(mut self, org_name: &[u8]) -> Self {
-        Arc::make_mut(&mut self.meta).org_name = RawBytes::new(org_name).into_owned();
+        self.meta.org_name = RawBytes::new(org_name).into_owned();
         self
     }
 

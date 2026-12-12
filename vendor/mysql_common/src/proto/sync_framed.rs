@@ -60,8 +60,8 @@ impl<T> MySyncFramed<T> {
             // capacity per connection, retained for the connection's
             // whole lifetime. Start small instead; both buffers grow on
             // demand via `reserve` in the codec/read loop.
-            in_buf: BytesMut::with_capacity(64 * 1024),
-            out_buf: BytesMut::with_capacity(64 * 1024),
+            in_buf: BytesMut::with_capacity(8 * 1024),
+            out_buf: BytesMut::with_capacity(8 * 1024),
             codec: PacketCodec::default(),
             stream,
         }
@@ -113,6 +113,12 @@ where
         self.codec.encode(item, &mut self.out_buf)?;
         with_interrupt!(self.stream.write_all(&self.out_buf))?;
         self.out_buf.clear();
+        // extDB-RS patch: release spare capacity after an oversized
+        // outgoing packet instead of retaining it for the connection's
+        // whole lifetime (see `shrink_in_buf_if_oversized`).
+        if self.out_buf.capacity() > 64 * 1024 {
+            self.out_buf = BytesMut::with_capacity(8 * 1024);
+        }
         Ok(())
     }
 
@@ -133,6 +139,17 @@ impl<T> MySyncFramed<T>
 where
     T: Read,
 {
+    /// extDB-RS patch: `in_buf` grows to the largest packet ever seen on
+    /// this connection and upstream retains that capacity forever. Once
+    /// a packet has been fully consumed (buffer drained), release spare
+    /// capacity above 64 KiB. The check is two compares per packet; the
+    /// shrink itself is paid once per oversized packet.
+    fn shrink_in_buf_if_oversized(&mut self) {
+        if self.in_buf.is_empty() && self.in_buf.capacity() > 64 * 1024 {
+            self.in_buf = BytesMut::with_capacity(8 * 1024);
+        }
+    }
+
     /// Returns `true` if `dst` contains the next packet.
     ///
     /// `false` means, that the `dst` is empty and the stream is at eof.
@@ -144,7 +161,10 @@ where
         loop {
             if self.eof {
                 return match self.codec.decode(&mut self.in_buf, dst)? {
-                    true => Ok(true),
+                    true => {
+                        self.shrink_in_buf_if_oversized();
+                        Ok(true)
+                    }
                     false => {
                         if self.in_buf.is_empty() {
                             Ok(false)
@@ -155,7 +175,10 @@ where
                 };
             } else {
                 match self.codec.decode(&mut self.in_buf, dst)? {
-                    true => return Ok(true),
+                    true => {
+                        self.shrink_in_buf_if_oversized();
+                        return Ok(true);
+                    }
                     false => unsafe {
                         self.in_buf.reserve(1);
                         match with_interrupt!(self.stream.read(&mut *slice_from_raw_parts_mut(

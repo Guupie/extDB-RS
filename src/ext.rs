@@ -11,10 +11,9 @@
 //! output limit is `outputSize - 1` everywhere; multi-part chunks split
 //! on UTF-8 char boundaries; `UPTIME2` also works unlocked; worker count
 //! defaults to 2×cores (no 8 cap; explicit ini values capped at 256).
-//! Worker (and reaper) threads are pinned round-robin to logical CPUs
-//! (`Main.Thread Affinity`, on by default; see [`crate::affinity`]) so
-//! they do not migrate and lose cache warmth; the calling Arma thread
-//! is never rebound.
+//! Worker (and reaper) threads can be pinned round-robin to logical
+//! CPUs (`Main.Thread Affinity`, off by default — measured slower, see
+//! [`crate::affinity`]); the calling Arma thread is never rebound.
 
 use crate::config::{self, IniFile};
 use crate::db::DbConfig;
@@ -101,18 +100,54 @@ impl ResultCell {
 /// cell without touching the map again.
 const RESULT_SHARDS: usize = 32;
 
+/// FxHash-style hasher (rustc-hash algorithm) for the results shards.
+/// Keys are sequential internal IDs (not attacker-controlled), and the
+/// poll path — the hottest map user — is latency-sensitive on the Arma
+/// calling thread; SipHash cost dominated the lookup. Not DoS-resistant
+/// by design (nothing external can choose an ID).
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+const FX_MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.hash = (self.hash.rotate_left(5) ^ b as u64).wrapping_mul(FX_MULTIPLIER);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ n).wrapping_mul(FX_MULTIPLIER);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+type ResultsMap = HashMap<u64, Arc<ResultCell>, FxBuildHasher>;
+
 struct ResultsStore {
-    shards: Vec<RwLock<HashMap<u64, Arc<ResultCell>>>>,
+    shards: Vec<RwLock<ResultsMap>>,
 }
 
 impl ResultsStore {
     fn new() -> ResultsStore {
         ResultsStore {
-            shards: (0..RESULT_SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+            shards: (0..RESULT_SHARDS)
+                .map(|_| RwLock::new(ResultsMap::default()))
+                .collect(),
         }
     }
 
-    fn shard(&self, id: u64) -> &RwLock<HashMap<u64, Arc<ResultCell>>> {
+    fn shard(&self, id: u64) -> &RwLock<ResultsMap> {
         &self.shards[(id as usize) & (RESULT_SHARDS - 1)]
     }
 
@@ -313,6 +348,17 @@ impl Ext {
         base_path: PathBuf,
         preset_logger: Option<(Arc<Logger>, PathBuf)>,
     ) -> Ext {
+        // Bound the `mysql` crate's global packet-buffer pool before its
+        // first use (it is initialised lazily on the first connect, which
+        // can only happen after this constructor returns and a protocol
+        // is registered, so no worker can race this). Upstream retains
+        // up to 128 pooled buffers with up to 4 MiB spare capacity each;
+        // cap spare capacity at 256 KiB per buffer (packets larger than
+        // that still work — `shrink_to` clamps at the packet length).
+        // An explicit user setting in the environment wins.
+        if std::env::var_os("RUST_MYSQL_BUFFER_SIZE_CAP").is_none() {
+            std::env::set_var("RUST_MYSQL_BUFFER_SIZE_CAP", "262144");
+        }
         let logger_flush = ini.get_bool("Log", "Flush", true);
         let allow_reset = ini.get_bool("Main", "Allow Reset", false);
         let (logger, log_dir) = match preset_logger {
@@ -321,7 +367,13 @@ impl Ext {
         };
         let max_threads = resolve_threads(&ini, &logger);
         logger.info(&format!("extDB3: Setting up {max_threads} Worker Threads"));
-        let pin_setting = ini.get_bool("Main", "Thread Affinity", true);
+        // Default OFF (measured 2026-12-12, see README perf notes):
+        // round-robin pinning cost ~25% async throughput on the bench
+        // host — a woken worker must wait for its pinned CPU, which with
+        // 2 workers/CPU is often busy with the sibling worker or the
+        // calling thread. The OS scheduler places blocking IO workers
+        // better. Explicit `Thread Affinity = true` still pins.
+        let pin_setting = ini.get_bool("Main", "Thread Affinity", false);
         let cpus = if pin_setting {
             crate::affinity::available_cpus()
         } else {
@@ -1503,16 +1555,22 @@ mod tests {
 
     #[test]
     fn thread_affinity_config() {
-        // Disabled in config: no pinning, workers start unpinned.
+        // Default (off, measured slower — see from_parts): unpinned.
+        let ext = make_ext("affinitydefault", "");
+        assert!(!ext.info().pin_threads, "pinning should be off by default");
+        assert!(ext.cpus.is_empty());
+        ext.stop();
+
+        // Explicitly disabled: same.
         let ext = make_ext("affinityoff", "Thread Affinity = false\n");
         assert!(!ext.info().pin_threads);
         assert!(ext.cpus.is_empty());
         ext.stop();
 
-        // Default (enabled): pinned where the platform supports it.
-        let ext = make_ext("affinityon", "");
+        // Explicitly enabled: pinned where the platform supports it.
+        let ext = make_ext("affinityon", "Thread Affinity = true\n");
         #[cfg(any(windows, target_os = "linux"))]
-        assert!(ext.info().pin_threads, "pinning should be on by default");
+        assert!(ext.info().pin_threads, "pinning should be on when enabled");
         #[cfg(not(any(windows, target_os = "linux")))]
         assert!(!ext.info().pin_threads, "no affinity API on this platform");
         assert_eq!(ext.info().pin_threads, !ext.cpus.is_empty());

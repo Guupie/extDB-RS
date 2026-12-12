@@ -23,9 +23,9 @@ path over plaintext TCP — no TLS, no server flags).
    `addons/extdb3.pbo` unchanged.
 4. Start the server.
 
-### ⚠️ `9:VERSION` returns `"0.2"` — fix your SQF version gate
+### ⚠️ `9:VERSION` returns `"0.3"` — fix your SQF version gate
 
-extDB-RS reports version `0.2` (crate version). The bundled PBO only
+extDB-RS reports version `0.3` (crate version). The bundled PBO only
 checks that the reply is non-empty, so the addon loads fine — **but**
 the community init examples (`init_sql_example.sqf` /
 `init_sql_custom_example.sqf`) and frameworks in the Altis Life family
@@ -71,12 +71,15 @@ No new keys are required; the shipped template works as-is.
 - `Main.Thread Affinity` — pin worker (and reaper) threads round-robin
   to logical CPUs so they don't migrate ("flap") between cores and lose
   cache warmth; with the default 2 × cores workers that's two workers
-  per CPU. Default `true`; `false` leaves placement to the OS
-  scheduler. Windows uses processor-group affinity (correct beyond 64
-  logical processors), Linux uses `sched_setaffinity` over the CPUs the
-  process is allowed on; other platforms just log "unpinned" and carry
-  on. The synchronous path running on the Arma calling thread is never
-  pinned — that thread belongs to the host process.
+  per CPU. **Default `false`** (placement left to the OS scheduler):
+  interleaved A/B measurement on the bench host showed pinning cost
+  ~25–30% async throughput — a woken worker must wait for its pinned
+  CPU, which at 2 workers/CPU is often busy. Set `true` to pin anyway.
+  Windows uses processor-group affinity (correct beyond 64 logical
+  processors), Linux uses `sched_setaffinity` over the CPUs the process
+  is allowed on; other platforms just log "unpinned" and carry on. The
+  synchronous path running on the Arma calling thread is never pinned —
+  that thread belongs to the host process.
 - `Main.Allow Reset` — enables `9:RESET`.
 - `Main.Randomize Config File` — renames the ini to
   `extdb3-conf-<8 random chars>.ini` after loading (direct-next-to-library
@@ -108,7 +111,7 @@ bool-conversion directionality, positional OUTPUT options…).
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays apply only the selected
    component (original switch fell through cumulatively).
 4. `UPTIME2` works unlocked too.
-5. `9:VERSION` → `"0.2"` (see warning above).
+5. `9:VERSION` → `"0.3"` (see warning above).
 6. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare
    `objNull`); `time` input emits a validated `'YYYY-MM-DD HH:MM:SS'`
    literal (was raw array text); prepared `mysql_escape` is a no-op;
@@ -148,11 +151,16 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
 - Pure-Rust `mysql` crate (v28) with a small purpose-built pool:
   prepared statements are cached per connection by the crate; rows are
   streamed straight into the output buffer (no row materialisation);
-  default workers = 2 × cores, pinned round-robin to logical CPUs
-  (`Main.Thread Affinity`, default on) so worker threads stay put
-  instead of migrating between cores.
+  default workers = 2 × cores. Worker pinning to logical CPUs
+  (`Main.Thread Affinity`) is **off by default** — measured slower
+  than OS-scheduler placement (see the round-2 numbers below).
+  Per-connection packet buffers start at 8 KiB (vendored
+  `mysql_common` patch; they grow on demand and shrink back after
+  oversized packets), column definitions no longer copy their name
+  strings, and the crate's global packet-buffer pool caps spare
+  capacity at 256 KiB per buffer.
 
-### Measured: extDB3 1.033 (C++) vs extDB-RS 0.2 (Rust), 12 Dec 2026
+### Measured: extDB3 1.033 (C++) vs extDB-RS 0.3 (Rust), 12 Dec 2026
 
 Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
 against MySQL 8.4.13 on the LAN (<1 ms RTT). Binaries: stock
@@ -231,11 +239,51 @@ Reading the results:
   section multiplies pooled connections (see the `max_connections`
   warning under Configuration).
 
+#### Round 2 (same day, interleaved A/B in one session)
+
+Isolated A/B pairs (median of 3, variants interleaved rep-by-rep so
+server-state drift hits both sides equally):
+
+- **Affinity off vs on** (32 workers): async `SELECT 1` 91,343 → 120,978
+  qps (+32%); table rows 97,300 → 116,084 (+19%). At 16 workers:
+  90,516 → 114,342 (+26%). Pinning is now opt-in (`Thread Affinity`
+  defaults off).
+- **Packet buffers 64 KiB → 8 KiB** (32 workers, affinity off):
+  throughput unchanged (106,685 → 106,828 qps `SELECT 1`), peak
+  private 6.74 → 4.31 MiB (−36%).
+
+Final head-to-head after all round-2 changes (median of 3,
+interleaved; same harness/server):
+
+| DLL | Workers | SYNC `SELECT 1` | ASYNC `SELECT 1` | ASYNC table rows | Peak private |
+| --- | --- | --- | --- | --- | --- |
+| old | 32 | 9,816 | 134,847 | 9,663 | 14.85 MiB |
+| old | auto (16) | 10,041 | 132,395 | 9,655 | 8.62 MiB |
+| new | 32 | 11,797 | 120,414 | 108,499 | 4.16 MiB |
+| new | auto (32) | 12,062 | 122,757 | 85,666 | 4.45 MiB |
+
+So in round-2 state: sync +20% vs old, `SELECT 1` async within ~10%
+of old at matched workers (was ~33% behind in round 1), table rows
+~9–11× old, and peak private RAM at auto defaults 4.45 vs 8.62 MiB
+(old auto). Per-worker private-RAM slope is now ≈0.11 MiB (was
+≈0.16). Round-2 changes: affinity default off; framed buffers start
+at 8 KiB and shrink back after oversized packets; vendored
+`mysql_common` no longer copies column-definition name strings
+(≤5 allocations + an `Arc` per column per query — only
+`column_type`/`flags` are read); the `mysql` crate's global
+packet-buffer pool spare-capacity capped at 256 KiB via
+`RUST_MYSQL_BUFFER_SIZE_CAP` (set in-process unless the user set it);
+FxHash-style hasher for the sharded results store (poll path).
+Absolute qps moved around between sessions when the LAN MySQL host
+was loaded (both DLLs together); within-session interleaved deltas
+above are the reliable signal.
+
 These numbers reflect two fixes made after the first measurement
 round, when extDB-RS plateaued at ~22k qps on `SELECT 1` with
 ≈4.1 MiB/worker RAM slope: (1) a vendored patch to `mysql_common`
 (`vendor/mysql_common`, applied via `[patch.crates-io]`) starting each
-connection's framed in/out buffers at 64 KiB instead of upstream's
+connection's framed in/out buffers at 64 KiB (8 KiB since round 2)
+instead of upstream's
 2 × 4 MiB preallocation — receiving into a 4 MiB spare buffer measured
 several-fold longer recv waits under concurrency (A/B-verified inside
 the framing layer: ~1,150 µs vs ~225 µs average recv at 32 threads),

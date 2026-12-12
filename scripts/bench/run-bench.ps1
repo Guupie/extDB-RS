@@ -107,7 +107,8 @@ Randomize Config File = false
 Allow Reset = false
 Thread = $Threads
 Threads = $Threads
-Thread Affinity = true
+; No "Thread Affinity" key: both DLLs run with their shipped defaults
+; (old extDB3 ignores the key entirely; extDB-RS defaults it off).
 
 [Log]
 Flush = true

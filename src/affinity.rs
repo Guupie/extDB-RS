@@ -4,9 +4,12 @@
 //! Unpinned threads migrate between logical CPUs whenever the host
 //! scheduler feels like it; each migration can cost cache warmth and
 //! adds jitter. Workers (mostly blocked on the job queue or a MySQL
-//! socket) therefore pin round-robin over the logical CPUs the host
+//! socket) can therefore pin round-robin over the logical CPUs the host
 //! process may run on: with the default 2×cores workers, each CPU
-//! carries exactly two workers.
+//! carries exactly two workers. This is opt-in (`Main.Thread Affinity`,
+//! default off): measured on the bench host it cost ~25% async
+//! throughput, because a woken worker must wait for its pinned CPU
+//! instead of running wherever the scheduler finds a free one.
 //!
 //! Only threads spawned by this crate are pinned. The synchronous
 //! path runs on the calling (Arma) thread, which belongs to the host
