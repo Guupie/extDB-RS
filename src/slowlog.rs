@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 //! Opt-in slow-query logging (`[Log] Slow Query Log` in `extdb3-conf.ini`).
 //!
 //! There is no fixed millisecond threshold: whether a statement counts as

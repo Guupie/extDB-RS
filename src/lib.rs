@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 //! extDB-RS: pure-Rust drop-in rebuild of extDB3 (Arma extension).
 //!
 //! The only exported symbol is `RVExtension(char *output, int outputSize,

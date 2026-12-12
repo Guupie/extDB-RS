@@ -1,20 +1,3 @@
-extDB-RS licence note
-=====================
-
-extDB-RS is a clean-room Rust port of extDB3 by Torndeco (Declan
-Ireland), written from the observable behaviour of the original C++
-source. The original source headers state GPL-3.0-or-later, and this
-port follows the same terms: GPL-3.0-or-later.
-
-The original project's licence files are preserved in this repository:
-
-- extDB3-License.txt (CC BY-NC-ND 4.0 — applies to the Arma addon
-  contents shipped in @extDB3/addons/)
-- extDB3-License-FLOSS-Exception.txt (permits repackaging the shared
-  library with FLOSS/APL-licensed projects)
-
-================================================================================
-
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
 

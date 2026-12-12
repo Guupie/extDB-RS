@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 //! SQF wire-protocol dispatcher (port of `src/ext.cpp`), lock state
 //! machine, results store, worker supervision and RESET.
 //!
@@ -317,7 +320,7 @@ impl Ext {
 
         let logger_flush = ini.get_bool("Log", "Flush", true);
         let (logger, log_dir) = make_main_logger(&base_path, Some(logger_flush));
-        logger.info("extDB3: https://bitbucket.org/torndeco/extdb3/wiki/Home");
+        logger.info("extDB3: https://github.com/tall1on/extDB-RS");
         logger.info(&format!("extDB3: Version: {}", EXTDB_VERSION));
         #[cfg(windows)]
         logger.info("extDB3: Windows Version");

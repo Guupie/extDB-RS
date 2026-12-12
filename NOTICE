@@ -1,0 +1,88 @@
+extDB-RS NOTICE
+===============
+
+Copyright (C) 2026 Luke Grandke
+
+extDB-RS is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the
+Free Software Foundation, either version 3 of the License, or (at your
+option) any later version. See the LICENSE file for the full text.
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License for more details.
+
+Origin
+------
+extDB-RS is an independent, clean-room Rust rewrite written from the
+observable behaviour and wire/config interface of extDB3 (the Arma 3
+database extension originally written by Torndeco) for drop-in
+compatibility. No original extDB3 source code is included in extDB-RS.
+Ideas, functional behaviour, and interface details are not copyrighted
+expression; the Rust implementation in this repository is the
+copyrighted work of its author named above and is licensed as stated
+above. Functional names/strings required for drop-in compatibility
+(file names, ini keys, SQF protocol tokens, error formats) are used
+as interface identifiers.
+
+Additional permission (GPLv3 section 7) -- FLOSS repackaging
+------------------------------------------------------------
+As a GPLv3 section 7 additional permission, the extDB-RS copyright
+holder grants permission to repackage the shared library built from
+this project (extDB3.dll / extDB3_x64.dll / extDB3.so / extDB3_x64.so)
+along with another project licensed under an OSI-approved licence,
+the Arma Public License, or the Arma Public License Share Alike,
+provided the extDB3-License-FLOSS-Exception.txt text is included
+with the repackaged library. The upstream extDB3 exception text of
+the same name, preserved in this repository for reference, reads:
+
+  You can repackage extDB3.dll / extDB3.so (shared library) along
+  with your project, if your project is licensed under one of the
+  following licenses: an OSI approved licence, the Arma Public
+  License, or the Arma Public License Share Alike.
+
+Bundled third-party addon (separate licence)
+--------------------------------------------
+File: addons/extdb3.pbo (in @extDB3/addons/ in release packages)
+
+This file is not part of the GPL-licensed Rust program. It is a
+separate work included as an aggregate component (GPLv3 section 5,
+final paragraph), and it remains under its own licence:
+
+  Creator:   Torndeco (Declan Ireland)
+  Licence:   Creative Commons Attribution-NonCommercial-NoDerivatives
+             4.0 International (CC BY-NC-ND 4.0) -- see the
+             extDB3-License.txt file in this package.
+  Source:    https://bitbucket.org/torndeco/extdb3
+  SHA256:    ff84b9b34c0365089502def598e41fe31413607dd4189b5fbdba6dcd55e94a27
+             (the file as preserved in packaging/addons/extdb3.pbo;
+             packaging copies it byte-for-byte, unmodified)
+
+Share it only verbatim, for non-commercial purposes, with the
+attribution above and a link to the licence. Do not distribute
+modified versions of it (NoDerivatives). It is provided "as is"
+without warranty (CC BY-NC-ND 4.0 section 5). Inclusion of this file
+does not imply endorsement of extDB-RS by its creator.
+
+Third-party Rust components
+---------------------------
+The mysql_common crate is vendored under vendor/mysql_common
+(MIT OR Apache-2.0; see vendor/mysql_common/LICENSE-MIT and
+vendor/mysql_common/LICENSE-APACHE, with local patches marked
+"extDB-RS patch" in the source). Release packages list every
+remaining dependency from Cargo.lock, with licence texts, in
+licenses/THIRD-PARTY-NOTICES.txt (generated at packaging time).
+
+Corresponding Source
+--------------------
+GPLv3 Corresponding Source for the shared library is available from
+the project repository: https://github.com/tall1on/extDB-RS
+Release packages also contain SOURCE.txt naming the release tag and
+git commit for the exact build.
+
+Trademarks
+----------
+"extDB3" in file names is used solely to identify the drop-in
+compatible library name required by Arma. No affiliation with, or
+endorsement by, the original extDB3 author is implied beyond the
+attributions above.

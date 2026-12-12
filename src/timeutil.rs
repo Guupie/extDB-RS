@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 //! `9:` system time commands: UPTIME/UPTIME2, LOCAL_TIME/UTC_TIME with
 //! offsets, DATEADD.
 //!

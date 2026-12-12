@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 //! SteamID -> BE GUID conversion: MD5("BE" + 8 little-endian bytes of the
 //! SteamID64) as lowercase hex. Byte-faithful port of the original
 //! `md5(bestring.str())` behaviour (see `sql_custom.cpp` / `statement.cpp`).

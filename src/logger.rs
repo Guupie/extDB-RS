@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 //! Rotating file logger matching the original spdlog layout:
 //! `<logs>/<Y>/<M>/<D>/<H>-<M>-<S>` base file, 100 MiB × 3 files
 //! (base, `.1`, `.2`). `Log.Flush=true` flushes after every record

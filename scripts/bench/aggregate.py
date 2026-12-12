@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Luke Grandke
+# SPDX-License-Identifier: GPL-3.0-or-later
+# See LICENSE and NOTICE in the repository root.
 """Aggregate bench raw logs (from run-bench.ps1) into median tables.
 
 Usage: python scripts/bench/aggregate.py <results-dir>

@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 //! Raw SQL protocol (port of `protocols/sql.cpp`).
 //!
 //! Init options are `-`-separated, case-insensitive: `TEXT` (mode 1,

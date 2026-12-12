@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 /*
  * bench.c — identical DLL-level benchmark harness for old extDB3 (C++) and
  * extDB-RS (Rust). Loads an extDB3_x64.dll by path, registers one database

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Luke Grandke
+# SPDX-License-Identifier: GPL-3.0-or-later
+# See LICENSE and NOTICE in the repository root.
 # Integration-test server matrix (one profile at a time).
 # Usage: docker compose --profile mysql84 up -d --wait
 #        EXTDB_TEST_DB=1 EXTDB_TEST_PORT=13306 cargo test --test integration -- --ignored

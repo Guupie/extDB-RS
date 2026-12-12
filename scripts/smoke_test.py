@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Luke Grandke
+# SPDX-License-Identifier: GPL-3.0-or-later
+# See LICENSE and NOTICE in the repository root.
 """Smoke-test a built extDB3 library via ctypes (stdlib only).
 
 Usage: python3 scripts/smoke_test.py <path-to-extdb3.dll|.so>

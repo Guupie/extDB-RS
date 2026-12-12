@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Luke Grandke
+# SPDX-License-Identifier: GPL-3.0-or-later
+# See LICENSE and NOTICE in the repository root.
 <#
 .SYNOPSIS
     Benchmark old extDB3 (C++) vs extDB-RS (Rust) DLLs head-to-head.

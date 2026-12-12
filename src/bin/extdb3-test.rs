@@ -1,4 +1,7 @@
-/* extDB-RS — based on extDB3 (Torndeco) */
+/* extDB-RS
+ * Copyright (C) 2026 Luke Grandke
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * See LICENSE and NOTICE in the repository root. */
 //! Interactive test REPL (port of the original `test.cpp` TEST_APP):
 //! reads lines, `quit` exits, `test` spams 10k × five
 //! `1:SQL:TEST{1..5}:testing` calls. Output size defaults to 80 like the

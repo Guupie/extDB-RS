@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Luke Grandke
+# SPDX-License-Identifier: GPL-3.0-or-later
+# See LICENSE and NOTICE in the repository root.
 # Release build + package into dist/@extDB3 (Windows).
 #
 # Examples:

@@ -305,6 +305,13 @@ jobs:
 
             extDB-RS reports `9:VERSION` as `0.4`; relax the stock
             `parseNumber < 1.026` SQF gate when adopting it (see README).
+
+            Licence: GPL-3.0-or-later. Every zip contains a `licenses/`
+            folder (GPL text, NOTICE including the FLOSS repackaging
+            permission, the addon CC BY-NC-ND 4.0 licence, and
+            third-party notices) and a `SOURCE.txt` with the
+            Corresponding Source location for this build:
+            https://github.com/tall1on/extDB-RS/tree/${{ needs.detect.outputs.tag }}
           draft: true
           prerelease: ${{ needs.detect.outputs.prerelease }}
           fail_on_error: true

@@ -313,10 +313,18 @@ docker compose --profile mysql84 down -v
 
 ## Licence
 
-GPL-3.0-or-later, following the original extDB3 source headers. The
-original `extDB3-License.txt` (CC BY-NC-ND 4.0, addon) and
-`extDB3-License-FLOSS-Exception.txt` are preserved in the repo root —
-see `LICENSE` (repo owner: please confirm before public release).
+Copyright (C) 2026 Luke Grandke. GPL-3.0-or-later (see `LICENSE`), as
+an independent clean-room rewrite from the observable behaviour and
+interface of extDB3 — see `NOTICE` for origin, the GPLv3 §7 FLOSS
+repackaging permission, and bundled-component terms.
+
+Release packages include a `licenses/` folder with the GPL text,
+`NOTICE`, `extDB3-License.txt` (CC BY-NC-ND 4.0 — applies only to the
+bundled `addons/extdb3.pbo`, shipped unmodified),
+`extDB3-License-FLOSS-Exception.txt`, the vendored `mysql_common`
+licence texts, and a generated `THIRD-PARTY-NOTICES.txt`; a
+`SOURCE.txt` at the package root names the source repository, tag,
+and commit for the build.
 
 ### Third-party components
 
