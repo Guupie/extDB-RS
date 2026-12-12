@@ -157,7 +157,7 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
 Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
 against MySQL 8.4.13 on the LAN (<1 ms RTT). Binaries: stock
 `extDB3_x64.dll` reporting version **1.033** (1,575,936 B, plus
-`tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS (2,635,264 B).
+`tbbmalloc_x64.dll`) vs a release `extdb3.dll` of extDB-RS (2,597,888 B).
 Identical C harness (`scripts/bench/`, loads each DLL by path and drives
 the real SQF wire protocol from one client thread, fresh process per
 run): sync `0:` ×3,000, async `2:` `SELECT 1` ×30,000 and async `2:`
@@ -183,59 +183,70 @@ from each run's log.
 
 | DLL | Workers | SYNC `SELECT 1` | ASYNC `SELECT 1` | ASYNC table rows |
 | --- | --- | --- | --- | --- |
-| old | 1 | 12,326 | 11,439 | 4,521 |
-| old | 6 (classic cap) | 10,880 | 61,818 | 9,584 |
-| old | auto (16 actual) | 10,024 | 128,040 | 9,830 |
-| old | 32 | 9,566 | 130,269 | 10,002 |
-| new | 1 | 8,310 | 9,254 | 6,635 |
-| new | 6 | 8,484 | 20,898 | 23,448 |
-| new | 16 | 8,550 | 21,871 | 24,366 |
-| new | auto (32) | 8,224 | 22,225 | 23,198 |
+| old | 1 | 11,534 | 11,660 | 4,692 |
+| old | 6 (classic cap) | 11,053 | 64,035 | 10,268 |
+| old | auto (16 actual) | 10,380 | 132,585 | 9,965 |
+| old | 32 | 9,332 | 131,403 | 9,887 |
+| new | 1 | 11,977 | 12,190 | 7,883 |
+| new | 6 | 11,976 | 55,175 | 40,112 |
+| new | 16 | 11,984 | 88,048 | 66,497 |
+| new | auto (32) | 11,579 | 88,034 | 57,288 |
 
 **RAM (peak of bench process, MiB, median of 3)**
 
 | DLL | Workers | Peak working set | Peak private |
 | --- | --- | --- | --- |
-| old | 1 | 11.3 | 2.3 |
-| old | 6 (classic cap) | 13.4 | 4.4 |
-| old | auto (16 actual) | 17.8 | 8.8 |
-| old | 32 | 24.1 | 15.1 |
-| new | 1 | 10.3 | 5.1 |
-| new | 6 | 30.9 | 25.8 |
-| new | 16 | 72.0 | 66.9 |
-| new | auto (32) | 136.7 | 131.6 |
+| old | 1 | 11.4 | 2.3 |
+| old | 6 (classic cap) | 13.5 | 4.5 |
+| old | auto (16 actual) | 17.8 | 8.7 |
+| old | 32 | 23.8 | 14.8 |
+| new | 1 | 6.3 | 1.2 |
+| new | 6 | 7.3 | 2.2 |
+| new | 16 | 9.1 | 4.0 |
+| new | auto (32) | 11.1 | 6.0 |
 
-Reading the results (the matrix was run twice; headline rows agreed
-within ~5%):
+Reading the results:
 
-- **1 thread, matched:** close on trivial queries — old leads sync by
-  1.5× and async `SELECT 1` by 1.2×; new leads on real table rows by
-  1.5× (6,635 vs 4,521 qps).
-- **Old cap (6) vs new all-threads (auto = 32):** old still wins
-  overhead-only queries, 61,818 vs 22,225 qps on `SELECT 1` (2.8×);
-  new wins row-returning queries, 23,198 vs 9,584 qps on the table
-  workload (2.4×).
-- **Scaling shape differs by workload.** Old scales `SELECT 1` up to
-  ~130k qps at 16 workers, then plateaus; extDB-RS plateaus at
-  ~21–22k qps already at 6 workers. For table rows it inverts: old
-  plateaus at ~10k qps from 6 workers up, extDB-RS reaches ~23–24k qps
-  at 6 workers. The old DLL reached 130k qps through this same harness
-  and DB, so the ~22k `SELECT 1` plateau is in the new async path, not
-  a harness or DB ceiling. Real Arma queries (small rows, formatting
-  work) land between the two workloads.
+- **1 thread, matched:** parity on trivial queries (sync and async
+  `SELECT 1` within ~5%); new leads on real table rows by 1.7×
+  (7,883 vs 4,692 qps) at half the private RAM (1.2 vs 2.3 MiB).
+- **Old cap (6) vs new all-threads (auto = 32):** new now wins both
+  workloads — `SELECT 1`: 88,034 vs 64,035 qps (1.4×); table rows:
+  57,288 vs 10,268 qps (5.6×) — at lower peak RAM (6.0 vs 4.5 MiB
+  private is the one exception: 32 workers vs 6).
+- **Scaling:** both scale `SELECT 1` with workers; old retains a lead
+  at 16–32 workers on this overhead-only query (132k vs 88k qps,
+  ~1.5×), while for table rows old plateaus at ~10k qps from 6 workers
+  up and new reaches 40–66k qps (4–6.7×). Real Arma queries (small
+  rows, formatting work) land between the two workloads, closer to the
+  table end.
 - **Sync (`0:`) is thread-count independent** in both (overflow
-  connection on the calling thread): ~10–12k qps old vs ~8.2–8.5k new,
-  i.e. ≈95 vs ≈120 µs/query including LAN round-trip. A WAN database
-  compresses that percentage gap.
+  connection on the calling thread): ~11.6–12.0k qps new vs
+  ~9.3–11.5k old, i.e. ≈85 vs ≈90 µs/query including LAN round-trip.
 - **RAM grows linearly with workers** in both (each pool retains one
-  connection per worker): ≈0.4 MiB private per worker for old vs
-  ≈4.1 MiB per worker for new. At the auto defaults that's 8.8 MiB
-  private (old, 16 workers) vs 131.6 MiB (new, 32 workers). Until the
-  per-connection footprint comes down, prefer an explicit moderate
-  `Thread` (6–16) with extDB-RS — 32 workers bought no throughput over
-  6–16 here — and remember each `[Database]` section multiplies pooled
-  connections (see the `max_connections` warning under
-  Configuration).
+  connection per worker): ≈0.40 MiB private per worker for old vs
+  ≈0.16 MiB for new. At the auto defaults that's 8.7 MiB private
+  (old, 16 workers) vs 6.0 MiB (new, 32 workers); matched at 32
+  workers, new uses 6.0 vs old 14.8 MiB. Remember each `[Database]`
+  section multiplies pooled connections (see the `max_connections`
+  warning under Configuration).
+
+These numbers reflect two fixes made after the first measurement
+round, when extDB-RS plateaued at ~22k qps on `SELECT 1` with
+≈4.1 MiB/worker RAM slope: (1) a vendored patch to `mysql_common`
+(`vendor/mysql_common`, applied via `[patch.crates-io]`) starting each
+connection's framed in/out buffers at 64 KiB instead of upstream's
+2 × 4 MiB preallocation — receiving into a 4 MiB spare buffer measured
+several-fold longer recv waits under concurrency (A/B-verified inside
+the framing layer: ~1,150 µs vs ~225 µs average recv at 32 threads),
+and the preallocation dominated per-connection RAM; buffers grow on
+demand as before. (2) Dispatch-glue hardening in `src/ext.rs`: a
+batch-draining MPMC job queue (replacing a `Mutex<Receiver>` gate),
+sharded per-job result cells (replacing one global results mutex),
+and the protocol resolved once at submit time and carried in the job
+(submit-only throughput measured at ~2.8M qps through the same
+harness). Building this repo includes both fixes; the reproduction
+commands above pick them up automatically.
 
 ## Build from source
 

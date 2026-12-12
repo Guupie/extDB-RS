@@ -1,6 +1,6 @@
 [package]
 name = "extdb3-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "extDB-RS: pure-Rust drop-in rebuild of extDB3 (Arma extension)"
 license = "GPL-3.0-or-later"
@@ -18,6 +18,12 @@ required-features = ["test-app"]
 [features]
 default = []
 test-app = []
+
+# Vendored mysql_common with extDB-RS patches (see vendor/mysql_common):
+# framed stream buffers start at 64 KiB per connection instead of
+# upstream's 2 x 4 MiB preallocation retained for the connection lifetime.
+[patch.crates-io]
+mysql_common = { path = "vendor/mysql_common" }
 
 [dependencies]
 mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "client_ed25519"] }

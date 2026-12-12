@@ -25,11 +25,10 @@ use crate::protocols::sql::SqlProtocol;
 use crate::protocols::sql_custom::{self, SqlCustomProtocol};
 use crate::protocols::Protocol;
 use crate::timeutil;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const EXTDB_VERSION: &str = "0.1";
@@ -57,10 +56,83 @@ struct StoredResult {
     offset: usize,
 }
 
+/// One async job's result slot. The submit path inserts the cell (in
+/// `Pending` state) into the sharded results map, the worker completes
+/// it directly through its `Arc` (no map lock on completion), and a
+/// poll locks only this cell — never a global results mutex. `None`
+/// inside means the result was already taken by a retrieval.
+struct ResultCell {
+    inner: Mutex<Option<StoredResult>>,
+}
+
+impl ResultCell {
+    fn pending() -> Arc<Self> {
+        Arc::new(ResultCell {
+            inner: Mutex::new(Some(StoredResult {
+                wait: true,
+                message: Vec::new(),
+                offset: 0,
+            })),
+        })
+    }
+
+    fn ready(message: Vec<u8>) -> Arc<Self> {
+        Arc::new(ResultCell {
+            inner: Mutex::new(Some(StoredResult {
+                wait: false,
+                message,
+                offset: 0,
+            })),
+        })
+    }
+
+    fn complete(&self, message: Vec<u8>) {
+        *crate::lock(&self.inner) = Some(StoredResult {
+            wait: false,
+            message,
+            offset: 0,
+        });
+    }
+}
+
+/// Results map sharded by `id & (RESULT_SHARDS - 1)` (sequential IDs
+/// distribute evenly). Inserts/removals take one shard's write lock;
+/// polls clone the cell `Arc` under a brief read lock, then work on the
+/// cell without touching the map again.
+const RESULT_SHARDS: usize = 32;
+
+struct ResultsStore {
+    shards: Vec<RwLock<HashMap<u64, Arc<ResultCell>>>>,
+}
+
+impl ResultsStore {
+    fn new() -> ResultsStore {
+        ResultsStore {
+            shards: (0..RESULT_SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+        }
+    }
+
+    fn shard(&self, id: u64) -> &RwLock<HashMap<u64, Arc<ResultCell>>> {
+        &self.shards[(id as usize) & (RESULT_SHARDS - 1)]
+    }
+
+    fn insert(&self, id: u64, cell: Arc<ResultCell>) {
+        crate::write(self.shard(id)).insert(id, cell);
+    }
+
+    fn lookup(&self, id: u64) -> Option<Arc<ResultCell>> {
+        crate::read(self.shard(id)).get(&id).cloned()
+    }
+
+    fn remove(&self, id: u64) {
+        crate::write(self.shard(id)).remove(&id);
+    }
+}
+
 struct Shared {
     protocols: RwLock<HashMap<String, Arc<dyn Protocol>>>,
     pools: RwLock<HashMap<String, Arc<DatabasePool>>>,
-    results: Mutex<HashMap<u64, StoredResult>>,
+    results: ResultsStore,
     counter: AtomicU64,
     stmt_cache_size: Arc<AtomicUsize>,
     custom_stmt_total: AtomicUsize,
@@ -69,14 +141,84 @@ struct Shared {
     log_dir: PathBuf,
 }
 
+/// A queued unit of work. The protocol is resolved once at submit time
+/// (no per-job map lookup on the worker) and the result cell is carried
+/// so completion needs no results-map lock at all.
 struct Job {
-    protocol_name: String,
+    protocol: Arc<dyn Protocol>,
     data: Vec<u8>,
-    unique_id: Option<u64>,
+    cell: Option<Arc<ResultCell>>,
+}
+
+/// MPMC job queue: one mutex + condvar, but workers drain in batches
+/// (`JOB_BATCH` jobs per lock acquisition) instead of serializing every
+/// single pop through a `Mutex<Receiver>` gate around a blocking recv.
+const JOB_BATCH: usize = 8;
+
+struct JobQueue {
+    state: Mutex<JobQueueState>,
+    cond: Condvar,
+}
+
+struct JobQueueState {
+    queue: VecDeque<Job>,
+    closed: bool,
+}
+
+impl JobQueue {
+    fn new() -> Arc<JobQueue> {
+        Arc::new(JobQueue {
+            state: Mutex::new(JobQueueState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            cond: Condvar::new(),
+        })
+    }
+
+    /// Returns false when the queue is closed (job dropped by caller).
+    fn push(&self, job: Job) -> bool {
+        {
+            let mut st = crate::lock(&self.state);
+            if st.closed {
+                return false;
+            }
+            st.queue.push_back(job);
+        }
+        self.cond.notify_one();
+        true
+    }
+
+    fn close(&self) {
+        {
+            let mut st = crate::lock(&self.state);
+            st.closed = true;
+        }
+        self.cond.notify_all();
+    }
+
+    /// Move up to `JOB_BATCH` queued jobs into `out`. Returns false when
+    /// the queue is closed and fully drained (worker exit signal).
+    /// Queued jobs are always drained before exit, matching the old
+    /// mpsc channel-close semantics.
+    fn pop_batch(&self, out: &mut Vec<Job>) -> bool {
+        let mut st = crate::lock(&self.state);
+        loop {
+            if !st.queue.is_empty() {
+                let n = JOB_BATCH.min(st.queue.len());
+                out.extend(st.queue.drain(..n));
+                return true;
+            }
+            if st.closed {
+                return false;
+            }
+            st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 struct Workers {
-    sender: Option<Sender<Job>>,
+    queue: Option<Arc<JobQueue>>,
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -199,7 +341,7 @@ impl Ext {
         let shared = Arc::new(Shared {
             protocols: RwLock::new(HashMap::new()),
             pools: RwLock::new(HashMap::new()),
-            results: Mutex::new(HashMap::new()),
+            results: ResultsStore::new(),
             counter: AtomicU64::new(FIRST_ID),
             stmt_cache_size: Arc::new(AtomicUsize::new(64)),
             custom_stmt_total: AtomicUsize::new(0),
@@ -219,7 +361,7 @@ impl Ext {
             config: ini,
             shared,
             workers: Mutex::new(Workers {
-                sender: None,
+                queue: None,
                 handles: Vec::new(),
             }),
             cpus,
@@ -257,42 +399,43 @@ impl Ext {
     // ------------------------------------------------------------------
 
     fn start_workers(&self) {
-        let (tx, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let queue = JobQueue::new();
         let mut handles = Vec::with_capacity(self.info.max_threads);
         for i in 0..self.info.max_threads {
-            let rx = rx.clone();
-            let shared = self.shared.clone();
+            let queue = queue.clone();
+            let logger = self.shared.logger.clone();
             let cpu = crate::affinity::cpu_for_index(i, &self.cpus);
             let handle = std::thread::Builder::new()
                 .name(format!("extdb3-worker-{i}"))
-                .spawn(move || worker_loop(rx, shared, cpu))
+                .spawn(move || worker_loop(queue, logger, cpu))
                 .expect("worker thread spawn");
             handles.push(handle);
         }
         let mut w = crate::lock(&self.workers);
-        w.sender = Some(tx);
+        w.queue = Some(queue);
         w.handles = handles;
     }
 
     fn stop_workers(&self) {
-        let (sender, handles) = {
+        let (queue, handles) = {
             let mut w = crate::lock(&self.workers);
-            (w.sender.take(), std::mem::take(&mut w.handles))
+            (w.queue.take(), std::mem::take(&mut w.handles))
         };
-        drop(sender);
+        if let Some(q) = queue {
+            q.close();
+        }
         for h in handles {
             let _ = h.join();
         }
     }
 
     fn queue(&self, job: Job) {
-        let sender = {
+        let queue = {
             let w = crate::lock(&self.workers);
-            w.sender.clone()
+            w.queue.clone()
         };
-        if let Some(tx) = sender {
-            if tx.send(job).is_err() {
+        if let Some(q) = queue {
+            if !q.push(job) {
                 self.shared
                     .logger
                     .info("extDB3: Worker queue closed, job dropped");
@@ -354,26 +497,24 @@ impl Ext {
 
     fn save_result(&self, message: Vec<u8>) -> u64 {
         // Relaxed suffices: the atomic RMW guarantees unique IDs, and the
-        // results-store insert below publishes via its Mutex.
+        // shard insert below publishes the cell via its RwLock.
         let id = self.shared.counter.fetch_add(1, Ordering::Relaxed);
-        crate::lock(&self.shared.results).insert(
-            id,
-            StoredResult {
-                wait: false,
-                message,
-                offset: 0,
-            },
-        );
+        self.shared.results.insert(id, ResultCell::ready(message));
         id
     }
 
     fn get_single(&self, id: u64, limit: usize) -> Vec<u8> {
-        // Remove under the lock, copy (only if a multi-part cursor is
-        // part-way through) after releasing it; the common offset-0 path
-        // moves the stored buffer with no copy at all.
-        let entry = {
-            let mut results = crate::lock(&self.shared.results);
-            let Some(entry) = results.get(&id) else {
+        // Clone the cell Arc under a brief shard read lock, then take
+        // the payload under the cell lock only; the common offset-0
+        // path moves the stored buffer with no copy at all. A second
+        // concurrent poll of the same id sees the taken (None) cell and
+        // returns empty, matching the old remove-then-absent outcome.
+        let Some(cell) = self.shared.results.lookup(id) else {
+            return Vec::new();
+        };
+        let taken = {
+            let mut inner = crate::lock(&cell.inner);
+            let Some(entry) = inner.as_mut() else {
                 return Vec::new();
             };
             if entry.wait {
@@ -382,30 +523,41 @@ impl Ext {
             if entry.message.len() - entry.offset > limit {
                 return b"[5]".to_vec();
             }
-            results.remove(&id).expect("entry checked present above")
+            inner.take().expect("entry checked present above")
         };
-        if entry.offset == 0 {
-            entry.message
+        self.shared.results.remove(id);
+        if taken.offset == 0 {
+            taken.message
         } else {
-            entry.message[entry.offset..].to_vec()
+            taken.message[taken.offset..].to_vec()
         }
     }
 
     fn get_multi(&self, id: u64, limit: usize) -> Vec<u8> {
-        let mut results = crate::lock(&self.shared.results);
-        let Some(entry) = results.get_mut(&id) else {
+        let Some(cell) = self.shared.results.lookup(id) else {
+            return Vec::new();
+        };
+        let mut inner = crate::lock(&cell.inner);
+        let Some(entry) = inner.as_mut() else {
             return Vec::new();
         };
         if entry.wait {
             return b"[3]".to_vec();
         }
         if entry.offset >= entry.message.len() {
-            results.remove(&id);
+            *inner = None;
+            drop(inner);
+            self.shared.results.remove(id);
             return Vec::new();
         }
         let end = chunk_end(&entry.message, entry.offset, limit);
         let chunk = entry.message[entry.offset..end].to_vec();
         entry.offset = end;
+        if entry.offset >= entry.message.len() {
+            *inner = None;
+            drop(inner);
+            self.shared.results.remove(id);
+        }
         chunk
     }
 
@@ -421,11 +573,6 @@ impl Ext {
         }
         let key = String::from_utf8_lossy(name).into_owned();
         crate::read(&self.shared.protocols).get(&key).cloned()
-    }
-
-    fn protocol_exists(&self, name: &[u8]) -> bool {
-        let key = String::from_utf8_lossy(name);
-        crate::read(&self.shared.protocols).contains_key(key.as_ref())
     }
 
     /// Split `0:<proto>:<data>` / `1:` / `2:` at the second colon (index ≥ 2).
@@ -472,10 +619,16 @@ impl Ext {
             ));
             return;
         };
+        // Unknown protocol: silently dropped, exactly as before (the
+        // worker-side lookup failure produced an error string that the
+        // one-way path discarded).
+        let Some(protocol) = self.find_protocol(name) else {
+            return;
+        };
         self.queue(Job {
-            protocol_name: String::from_utf8_lossy(name).into_owned(),
+            protocol,
             data: data.to_vec(),
-            unique_id: None,
+            cell: None,
         });
     }
 
@@ -487,27 +640,21 @@ impl Ext {
             ));
             return b"[0,\"Error Invalid Format\"]".to_vec();
         };
-        if !self.protocol_exists(name) {
+        let Some(protocol) = self.find_protocol(name) else {
             self.logger().info(&format!(
                 "extDB3: Error Unknown Protocol: {} Input String: {}",
                 String::from_utf8_lossy(name),
                 String::from_utf8_lossy(input)
             ));
             return b"[0,\"Error Unknown Protocol\"]".to_vec();
-        }
+        };
         let id = self.shared.counter.fetch_add(1, Ordering::Relaxed);
-        crate::lock(&self.shared.results).insert(
-            id,
-            StoredResult {
-                wait: true,
-                message: Vec::new(),
-                offset: 0,
-            },
-        );
+        let cell = ResultCell::pending();
+        self.shared.results.insert(id, cell.clone());
         self.queue(Job {
-            protocol_name: String::from_utf8_lossy(name).into_owned(),
+            protocol,
             data: data.to_vec(),
-            unique_id: Some(id),
+            cell: Some(cell),
         });
         format!("[2,\"{id}\"]").into_bytes()
     }
@@ -925,35 +1072,19 @@ fn pin_self(cpu: Option<usize>, logger: &Logger, role: &str) {
     }
 }
 
-fn worker_loop(rx: Arc<Mutex<Receiver<Job>>>, shared: Arc<Shared>, cpu: Option<usize>) {
-    pin_self(cpu, &shared.logger, "worker");
+fn worker_loop(queue: Arc<JobQueue>, logger: Arc<Logger>, cpu: Option<usize>) {
+    pin_self(cpu, &logger, "worker");
+    let mut batch: Vec<Job> = Vec::with_capacity(JOB_BATCH);
     loop {
-        // `Receiver` is not `Sync`; the mutex is held only across `recv`
-        // (one waiter at a time), never across job execution.
-        let job = {
-            let guard = crate::lock(&rx);
-            match guard.recv() {
-                Ok(j) => j,
-                Err(_) => return, // channel closed: shutdown
+        batch.clear();
+        if !queue.pop_batch(&mut batch) {
+            return; // queue closed and drained: shutdown
+        }
+        for job in batch.drain(..) {
+            let result = call_catching(&job.protocol, &job.data, true);
+            if let Some(cell) = &job.cell {
+                cell.complete(result);
             }
-        };
-        let protocol = {
-            let protocols = crate::read(&shared.protocols);
-            protocols.get(&job.protocol_name).cloned()
-        };
-        let result = match protocol {
-            Some(p) => call_catching(&p, &job.data, true),
-            None => b"[0,\"Error Unknown Protocol\"]".to_vec(),
-        };
-        if let Some(id) = job.unique_id {
-            crate::lock(&shared.results).insert(
-                id,
-                StoredResult {
-                    wait: false,
-                    message: result,
-                    offset: 0,
-                },
-            );
         }
     }
 }

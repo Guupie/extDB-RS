@@ -71,9 +71,54 @@ static DWORD WINAPI sampler(void *unused) {
 }
 
 /* async windowed run; exact!=NULL -> every result must strcmp-equal it,
- * otherwise every result must start with prefix. Returns ms elapsed. */
+ * otherwise every result must start with prefix. Returns ms elapsed.
+ * BENCH_SUBMIT_ONLY=1 diagnostic: submit all N first (no interleaved
+ * polling), print submit-phase and poll-phase timings separately, so a
+ * client-side submit/poll ceiling can be told apart from exec time. */
+static double run_async_submitonly(const char *query, int n,
+                                   const char *exact, const char *prefix, long *errors) {
+    char submit[1024], getbuf[64];
+    int *ids = (int *)malloc(sizeof(int) * (n > 0 ? n : 1));
+    char *done = (char *)calloc(n > 0 ? n : 1, 1);
+    *errors = 0;
+    double t0 = now_ms();
+    int pending = 0;
+    for (int i = 0; i < n; i++) {
+        snprintf(submit, sizeof(submit), "2:BENCH:%s", query);
+        const char *r = call_ext(submit);
+        if (r[0] != '[' || r[1] != '2') { (*errors)++; ids[i] = -1; done[i] = 1; continue; }
+        const char *q1 = strchr(r, '"');
+        ids[i] = q1 ? atoi(q1 + 1) : -1;
+        if (ids[i] < 0) { (*errors)++; done[i] = 1; } else pending++;
+    }
+    double submit_ms = now_ms() - t0;
+    double t1 = now_ms();
+    long sweeps = 0;
+    while (pending > 0) {
+        if (++sweeps > 2000000L) { *errors += pending; break; }
+        for (int i = 0; i < n; i++) {
+            if (done[i]) continue;
+            snprintf(getbuf, sizeof(getbuf), "4:%d", ids[i]);
+            const char *r = call_ext(getbuf);
+            if (strcmp(r, "[3]") == 0) continue;
+            done[i] = 1; pending--;
+            if (exact) { if (strcmp(r, exact) != 0) (*errors)++; }
+            else if (strncmp(r, prefix, strlen(prefix)) != 0) (*errors)++;
+        }
+        if (pending > 0) SwitchToThread();
+    }
+    double poll_ms = now_ms() - t1;
+    printf("SUBMITONLY submit_ms=%.1f submit_qps=%.0f poll_ms=%.1f poll_sweeps=%ld\n",
+           submit_ms, n * 1000.0 / submit_ms, poll_ms, sweeps);
+    free(ids); free(done);
+    return submit_ms + poll_ms;
+}
+
 static double run_async(const char *query, int n, int window,
                         const char *exact, const char *prefix, long *errors) {
+    if (getenv("BENCH_SUBMIT_ONLY")) {
+        return run_async_submitonly(query, n, exact, prefix, errors);
+    }
     char submit[1024], getbuf[64];
     int *ids = (int *)malloc(sizeof(int) * window);
     char *done = (char *)malloc(window);
