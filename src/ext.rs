@@ -10,7 +10,9 @@
 //! use a local input length (no shared mutable parse state); effective
 //! output limit is `outputSize - 1` everywhere; multi-part chunks split
 //! on UTF-8 char boundaries; `UPTIME2` also works unlocked; worker count
-//! defaults to 2×cores (no 8 cap; explicit ini values capped at 256).
+//! defaults to 1× logical CPUs (no 8 cap; explicit ini values capped at
+//! 256). `available_parallelism` counts logical CPUs (SMT threads), not
+//! physical cores — on a 9800X3D (8 cores / 16 threads) auto is 16, not 32.
 //! Worker (and reaper) threads can be pinned round-robin to logical
 //! CPUs (`Main.Thread Affinity`, off by default — measured slower, see
 //! [`crate::affinity`]); the calling Arma thread is never rebound.
@@ -375,10 +377,11 @@ impl Ext {
         logger.info(&format!("extDB3: Setting up {max_threads} Worker Threads"));
         // Default OFF (measured 2026-12-12, see README perf notes):
         // round-robin pinning cost ~25% async throughput on the bench
-        // host — a woken worker must wait for its pinned CPU, which with
-        // 2 workers/CPU is often busy with the sibling worker or the
-        // calling thread. The OS scheduler places blocking IO workers
-        // better. Explicit `Thread Affinity = true` still pins.
+        // host at both 32 workers (2 per logical CPU, the then-default)
+        // and 16 — a woken worker must wait for its pinned CPU instead
+        // of running wherever the scheduler finds a free one. The OS
+        // scheduler places blocking IO workers better. Explicit
+        // `Thread Affinity = true` still pins.
         let pin_setting = ini.get_bool("Main", "Thread Affinity", false);
         let cpus = if pin_setting {
             crate::affinity::available_cpus()
@@ -1241,7 +1244,10 @@ fn resolve_slow_query_log(ini: &IniFile, logger: &Logger) -> bool {
 }
 
 fn resolve_threads(ini: &IniFile, logger: &Logger) -> usize {
-    let cores = std::thread::available_parallelism()
+    // Logical CPUs available to this process (affinity mask / cgroup
+    // quota), NOT physical cores: SMT siblings count separately, so a
+    // 9800X3D (8 cores / 16 threads) reports 16 here.
+    let logical_cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
     let raw = ini
@@ -1260,20 +1266,27 @@ fn resolve_threads(ini: &IniFile, logger: &Logger) -> usize {
                     n
                 }
             }
-            Ok(_) => auto_threads(cores),
+            Ok(_) => auto_threads(logical_cpus),
             Err(_) => {
                 logger.info(&format!(
                     "extDB3: Invalid Main.Threads value {v:?}, auto-detecting"
                 ));
-                auto_threads(cores)
+                auto_threads(logical_cpus)
             }
         },
-        None => auto_threads(cores),
+        None => auto_threads(logical_cpus),
     }
 }
 
-fn auto_threads(cores: usize) -> usize {
-    (2 * cores).max(2)
+fn auto_threads(logical_cpus: usize) -> usize {
+    // One worker per logical CPU (min 2). Workers are mostly blocked on
+    // the MySQL socket, so this already allows a full set of in-flight
+    // queries; the previous 2×logical default (32 on a 16-thread host)
+    // measured no faster than 1×logical on the bench host (README perf
+    // notes, round 1: 16 vs 32 workers) while doubling the per-database
+    // pooled-connection cap. Oversubscription is still available via an
+    // explicit Thread/Threads value.
+    logical_cpus.max(2)
 }
 
 fn make_main_logger(base_path: &Path, flush: Option<bool>) -> (Arc<Logger>, PathBuf) {
@@ -1572,9 +1585,13 @@ mod tests {
         let base = temp_base("threads");
         let logger = Arc::new(Logger::new(&base.join("t.log"), true));
         let auto = resolve_threads(&ini, &logger);
-        assert!(
-            auto >= 2 && auto.is_multiple_of(2),
-            "auto = 2*cores, got {auto}"
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        assert_eq!(
+            auto,
+            logical.max(2),
+            "auto = 1 worker per logical CPU (min 2), got {auto}"
         );
         let ini = IniFile::parse("[Main]\nVersion = 1\nThread = 4\n").unwrap();
         assert_eq!(resolve_threads(&ini, &logger), 4);

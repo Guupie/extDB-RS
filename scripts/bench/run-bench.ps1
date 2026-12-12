@@ -21,7 +21,9 @@
 
     Worker counts tested: 1, 6 (classic extDB3 auto cap), auto (0), 32 for
     the old DLL and 1, 6, 16, auto (0) for the new one. Auto = old: whatever
-    the binary logs; new: 2 x logical CPUs. Both Thread and Threads keys are
+    the binary logs (16 on a 16-thread host); new: 1 x logical CPUs (also
+    16 there, so new-16 explicit should match new-auto -- a sanity check
+    that explicit and auto paths agree). Both Thread and Threads keys are
     written so old (Threads only) and new (Threads wins) see the same value.
 
 .PARAMETER Config

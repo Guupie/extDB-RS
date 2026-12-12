@@ -10,7 +10,7 @@ path over plaintext TCP — no TLS, no server flags).
 - Windows + Linux, x86_64 only. No 32-bit builds.
 - Windows binaries are built with a static CRT (`+crt-static`): no VC++
   redistributable needed. The library depends only on system libraries.
-- Worker threads default to **2 × CPU cores** (no legacy 6/8 caps).
+- Worker threads default to **1 per logical CPU** (16 on an 8-core/16-thread CPU; no legacy 6/8 caps).
 
 ## Install (drop-in over an existing @extDB3)
 
@@ -63,18 +63,23 @@ adopting extDB-RS. This is the one deliberate wire-visible break.
 No new keys are required; the shipped template works as-is.
 
 - `Main.Thread` / `Main.Threads` — worker threads. **Both** spellings are
-  read (`Threads` wins). Absent/0/unparsable = auto (**2 × cores**, min 2).
-  Manual values 1–256 are honoured. ⚠️ Each registered database keeps up
-  to *worker-count* pooled connections: with `Thread=0` on a 32-core host
-  and several `[Database]` sections, total connections can approach
-  `64 × sections` — check your server's `max_connections`.
+  read (`Threads` wins). Absent/0/unparsable = auto (**1 worker per
+  logical CPU**, min 2 — `available_parallelism`, i.e. SMT threads count
+  separately: 16 workers on an 8-core/16-thread CPU such as the
+  9800X3D). Manual values 1–256 are honoured; set one above the
+  logical-CPU count to oversubscribe deliberately. ⚠️ Each registered
+  database keeps up to *worker-count* pooled connections: with
+  `Thread=0` on a 64-logical-CPU host and several `[Database]`
+  sections, total connections can approach `64 × sections` — check
+  your server's `max_connections`.
 - `Main.Thread Affinity` — pin worker (and reaper) threads round-robin
   to logical CPUs so they don't migrate ("flap") between cores and lose
-  cache warmth; with the default 2 × cores workers that's two workers
-  per CPU. **Default `false`** (placement left to the OS scheduler):
+  cache warmth; with the default workers that's one worker per logical
+  CPU. **Default `false`** (placement left to the OS scheduler):
   interleaved A/B measurement on the bench host showed pinning cost
   ~25–30% async throughput — a woken worker must wait for its pinned
-  CPU, which at 2 workers/CPU is often busy. Set `true` to pin anyway.
+  CPU (at the 32-worker bench config, two workers shared each CPU).
+  Set `true` to pin anyway.
   Windows uses processor-group affinity (correct beyond 64 logical
   processors), Linux uses `sched_setaffinity` over the CPUs the process
   is allowed on; other platforms just log "unpinned" and carry on. The
@@ -163,7 +168,7 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
 - Pure-Rust `mysql` crate (v28) with a small purpose-built pool:
   prepared statements are cached per connection by the crate; rows are
   streamed straight into the output buffer (no row materialisation);
-  default workers = 2 × cores. Worker pinning to logical CPUs
+  default workers = 1 per logical CPU. Worker pinning to logical CPUs
   (`Main.Thread Affinity`) is **off by default** — measured slower
   than OS-scheduler placement (see the round-2 numbers below).
   Per-connection packet buffers start at 8 KiB (vendored
@@ -194,10 +199,16 @@ python scripts/bench/aggregate.py <outdir>
 
 Note on thread counts: the classic extDB3 auto cap is 6, but this 1.033
 rebuild logs "The worker threads limitation was removed" and its auto
-(`Threads = 0`) actually lands on the logical core count (**16**) — so
-6 is benchmarked explicitly below ("old cap"), alongside auto. extDB-RS
-auto is 2 × logical CPUs (**32**). Actual worker counts were verified
-from each run's log.
+(`Threads = 0`) actually lands on the logical CPU count (**16**) — so
+6 is benchmarked explicitly below ("old cap"), alongside auto.
+extDB-RS auto **at bench time** was 2 × logical CPUs (**32**); it has
+since been corrected to 1 × logical CPUs (**16** on this host), because
+the round-1 numbers below show 32 bought nothing over an explicit 16
+(`SELECT 1` identical, table rows worse) at double the pooled
+connections per database. The `auto (32)` rows below are therefore
+historical — read the explicit `new | 16` row as today's auto. Actual
+worker counts were verified from each run's log
+(`scripts/bench/aggregate.py` parses "Setting up N Worker Threads").
 
 **Throughput (queries/sec, median of 3)**
 
@@ -230,10 +241,11 @@ Reading the results:
 - **1 thread, matched:** parity on trivial queries (sync and async
   `SELECT 1` within ~5%); new leads on real table rows by 1.7×
   (7,883 vs 4,692 qps) at half the private RAM (1.2 vs 2.3 MiB).
-- **Old cap (6) vs new all-threads (auto = 32):** new now wins both
+- **Old cap (6) vs new all-threads (then-auto = 32):** new won both
   workloads — `SELECT 1`: 88,034 vs 64,035 qps (1.4×); table rows:
-  57,288 vs 10,268 qps (5.6×) — at lower peak RAM (6.0 vs 4.5 MiB
-  private is the one exception: 32 workers vs 6).
+  57,288 vs 10,268 qps (5.6×). At today's auto (16) the explicit-16 row
+  is the relevant comparison: 88,048 qps `SELECT 1` / 66,497 qps table
+  rows at 4.0 MiB private — i.e. no throughput loss vs 32, less RAM.
 - **Scaling:** both scale `SELECT 1` with workers; old retains a lead
   at 16–32 workers on this overhead-only query (132k vs 88k qps,
   ~1.5×), while for table rows old plateaus at ~10k qps from 6 workers
@@ -245,9 +257,10 @@ Reading the results:
   ~9.3–11.5k old, i.e. ≈85 vs ≈90 µs/query including LAN round-trip.
 - **RAM grows linearly with workers** in both (each pool retains one
   connection per worker): ≈0.40 MiB private per worker for old vs
-  ≈0.16 MiB for new. At the auto defaults that's 8.7 MiB private
-  (old, 16 workers) vs 6.0 MiB (new, 32 workers); matched at 32
-  workers, new uses 6.0 vs old 14.8 MiB. Remember each `[Database]`
+  ≈0.16 MiB for new. At the then-auto defaults that was 8.7 MiB private
+  (old, 16 workers) vs 6.0 MiB (new, 32 workers); at matched 16 workers
+  it's 8.7 vs 4.0 MiB, and matched at 32 workers, new uses 6.0 vs old
+  14.8 MiB. Remember each `[Database]`
   section multiplies pooled connections (see the `max_connections`
   warning under Configuration).
 
@@ -276,8 +289,9 @@ interleaved; same harness/server):
 
 So in round-2 state: sync +20% vs old, `SELECT 1` async within ~10%
 of old at matched workers (was ~33% behind in round 1), table rows
-~9–11× old, and peak private RAM at auto defaults 4.45 vs 8.62 MiB
-(old auto). Per-worker private-RAM slope is now ≈0.11 MiB (was
+~9–11× old, and peak private RAM at the then-auto defaults 4.45 vs
+8.62 MiB (old auto; new auto is 16 workers since the formula fix
+above, so compare the explicit-16 row for current-default RAM). Per-worker private-RAM slope is now ≈0.11 MiB (was
 ≈0.16). Round-2 changes: affinity default off; framed buffers start
 at 8 KiB and shrink back after oversized packets; vendored
 `mysql_common` no longer copies column-definition name strings
