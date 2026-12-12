@@ -23,9 +23,9 @@ path over plaintext TCP — no TLS, no server flags).
    `addons/extdb3.pbo` unchanged.
 4. Start the server.
 
-### ⚠️ `9:VERSION` returns `"0.1"` — fix your SQF version gate
+### ⚠️ `9:VERSION` returns `"0.2"` — fix your SQF version gate
 
-extDB-RS reports version `0.1` (crate version). The bundled PBO only
+extDB-RS reports version `0.2` (crate version). The bundled PBO only
 checks that the reply is non-empty, so the addon loads fine — **but**
 the community init examples (`init_sql_example.sqf` /
 `init_sql_custom_example.sqf`) and frameworks in the Altis Life family
@@ -108,7 +108,7 @@ bool-conversion directionality, positional OUTPUT options…).
 3. `LOCAL_TIME`/`UTC_TIME` offset arrays apply only the selected
    component (original switch fell through cumulatively).
 4. `UPTIME2` works unlocked too.
-5. `9:VERSION` → `"0.1"` (see warning above).
+5. `9:VERSION` → `"0.2"` (see warning above).
 6. SQL_CUSTOM text mode: `null` input emits SQL `NULL` (was a bare
    `objNull`); `time` input emits a validated `'YYYY-MM-DD HH:MM:SS'`
    literal (was raw array text); prepared `mysql_escape` is a no-op;
@@ -152,7 +152,7 @@ Protocols: `SQL` (raw), `SQL_CUSTOM` (ini-defined; see
   (`Main.Thread Affinity`, default on) so worker threads stay put
   instead of migrating between cores.
 
-### Measured: extDB3 1.033 (C++) vs extDB-RS 0.1 (Rust), 12 Dec 2026
+### Measured: extDB3 1.033 (C++) vs extDB-RS 0.2 (Rust), 12 Dec 2026
 
 Head-to-head on a Ryzen 7 9800X3D (8 cores / 16 threads, Windows 11)
 against MySQL 8.4.13 on the LAN (<1 ms RTT). Binaries: stock
